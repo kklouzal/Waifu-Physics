@@ -42,6 +42,18 @@ const ragdoll = new Ragdoll(world, spec, { scale: avatarRoot.scale.x, massKg: 55
 The spec is in the avatar root's local units, so it does not change when the root moves, turns about the
 vertical or scales; pass the root's world scale to `Ragdoll`.
 
+Helpers for animated characters:
+
+- `withFootSole(spec, ankleToSole)`: the feet are fitted to the bare body's rest pose; shoes or foot shape keys
+  move the shown sole. This moves the foot capsules so they touch the floor where the shown soles do.
+- `Ragdoll.filterCurrentOverlaps()`: bodies that touch in the current animated pose (a hand on the lap or the
+  hip) stop colliding with each other before they become dynamic, so they are not pushed apart.
+- `Ragdoll.setKinematic(kinematic, bodies)` and `Ragdoll.track(frames, dt)`: a partial ragdoll (one limb
+  dynamic on kinematic parents that follow the animation).
+- `Ragdoll.grabRetune(options, rampS)` and `grabFade(k)`: change the grip gradually, and let go gradually.
+- `PoseBinding.write`: key bones take the body rotations; bones folded into a body (shoulders, upper chest, a
+  head on a neck body, toes) keep their animated local rotation.
+
 ## Engine notes
 
 - Box3D springs (joint drives, the motor-joint grab, the support pin) are soft constraints normalised to the
