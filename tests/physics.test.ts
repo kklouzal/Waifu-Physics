@@ -278,6 +278,13 @@ test("pose binding: reading the rest pose gives the body frames; writing them ba
     assert.ok(bone.quaternion.angleTo(before[i]![1]) < 1e-4, `${bone.name} rotated`);
     assert.ok(bone.position.distanceTo(before[i]![0]) < 1e-5, `${bone.name} moved`);
   });
+  // A folded bone (the shoulder rides the chest) keeps its animated local rotation (a shrug).
+  const shoulder = h.bones.get("leftShoulder")!;
+  const shrug = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), 0.3);
+  shoulder.quaternion.copy(shrug);
+  binding.write(frames, 1, 1.3, FRAME_FLOATS);
+  assert.ok(shoulder.quaternion.angleTo(shrug) < 1e-6);
+  shoulder.quaternion.copy(before[[...h.bones.keys()].indexOf("leftShoulder")]![1]);
   // Half weight from a turned pelvis: the hips rotate half way.
   const turned = frames.slice();
   const q = new THREE.Quaternion(turned[3], turned[4], turned[5], turned[6]).premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), 0.4));

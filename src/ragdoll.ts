@@ -76,7 +76,7 @@ export class Ragdoll {
   private readonly kinematic: Uint8Array;
   private readonly rotation = new THREE.Quaternion();
   private grabbed = -1;
-  private grabRamp: { t: number; duration: number; hertz: number; damping: number; maxForce: number } | null = null;
+  private grabRamp: { t: number; duration: number; hertz: number; damping: number; maxForce: number; hertzFrom: number; forceFrom: number } | null = null;
   private readonly grabLocal = new THREE.Vector3();
   private supportPin = -1;
   private readonly frameScratch = new Float32Array(FRAME_FLOATS);
@@ -310,7 +310,7 @@ export class Ragdoll {
     const height = this.spec.height * this.scale;
     this.world.grab(this.first + body, this.grabLocal.toArray(), worldPoint.toArray(), hertz, o.damping, maxForce, (o.angularFriction ?? 0.05) * mg * (height / 1.6));
     this.grabbed = body;
-    this.grabRamp = { t: 0, duration: rampS, hertz, damping: o.damping, maxForce };
+    this.grabRamp = { t: 0, duration: rampS, hertz, damping: o.damping, maxForce, hertzFrom: 0.25, forceFrom: 0.1 };
     if (rampS > 0) this.world.grabTune(hertz * 0.25, o.damping, maxForce * 0.1);
   }
 
@@ -329,19 +329,31 @@ export class Ragdoll {
     if (ramp && ramp.t < ramp.duration) {
       ramp.t += dt;
       const u = Math.min(1, ramp.t / ramp.duration);
-      this.world.grabTune(ramp.hertz * (0.25 + 0.75 * u), ramp.damping, ramp.maxForce * (0.1 + 0.9 * u));
+      this.world.grabTune(ramp.hertz * (ramp.hertzFrom + (1 - ramp.hertzFrom) * u), ramp.damping, ramp.maxForce * (ramp.forceFrom + (1 - ramp.forceFrom) * u));
     }
     this.world.grabMove(target.x, target.y, target.z, dt);
   }
 
-  /** Retunes the grab (after a feel change). */
-  grabRetune(o: GrabOptions): void {
-    if (this.grabbed < 0 || !this.grabRamp) return;
+  /**
+   * Retunes the grab (a feel change, a stronger grip once she can be lifted). With rampS > 0 the
+   * change ramps from the current strength over rampS, as the grip does when it starts.
+   */
+  grabRetune(o: GrabOptions, rampS = 0): void {
+    const ramp = this.grabRamp;
+    if (this.grabbed < 0 || !ramp) return;
     const mg = this.mass * GRAVITY;
-    this.grabRamp.hertz = Math.min(MAX_SPRING_HERTZ, o.hertz * Math.sqrt(this.mass / this.masses[this.grabbed]!));
-    this.grabRamp.damping = o.damping;
-    this.grabRamp.maxForce = o.forceScale * mg;
-    if (this.grabRamp.t >= this.grabRamp.duration) this.world.grabTune(this.grabRamp.hertz, o.damping, this.grabRamp.maxForce);
+    const u = ramp.duration > 0 ? Math.min(1, ramp.t / ramp.duration) : 1;
+    const currentHertz = ramp.hertz * (ramp.hertzFrom + (1 - ramp.hertzFrom) * u);
+    const currentForce = ramp.maxForce * (ramp.forceFrom + (1 - ramp.forceFrom) * u);
+    ramp.hertz = Math.min(MAX_SPRING_HERTZ, o.hertz * Math.sqrt(this.mass / this.masses[this.grabbed]!));
+    ramp.damping = o.damping;
+    ramp.maxForce = o.forceScale * mg;
+    if (rampS > 0) {
+      ramp.t = 0;
+      ramp.duration = rampS;
+      ramp.hertzFrom = ramp.hertz > 0 ? Math.min(1, currentHertz / ramp.hertz) : 1;
+      ramp.forceFrom = ramp.maxForce > 0 ? Math.min(1, currentForce / ramp.maxForce) : 1;
+    } else if (ramp.t >= ramp.duration) this.world.grabTune(ramp.hertz, o.damping, ramp.maxForce);
   }
 
   /** Scales the grip's force cap by k (0..1) of its full strength: a gradual release. */

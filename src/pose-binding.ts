@@ -7,10 +7,13 @@
  *
  * - readFrames: body world frames from the bones' current world matrices (the drive target and the
  *   kinematic tracking pose).
- * - write: sets bone local rotations (and the hips position) so each mapped bone follows its body,
- *   blended over the animated local pose by a weight. Parents are resolved first from the physics
- *   pose itself (no world-matrix refresh per bone), so the cost is O(mapped bones); the caller
- *   refreshes world matrices once afterwards. Unmapped children (fingers, hair) keep their local pose.
+ * - write: sets the key bone of each body to the body's rotation (and the hips to its position),
+ *   blended over the animated local pose by a weight. Bones folded into a body (shoulders, upper
+ *   chest, head on a neck body, toes) keep their animated local rotation, so they ride the body
+ *   rigidly with the animation's own shrug or nod (re-imposing their rest offset would move them).
+ *   Parents are resolved first from the physics pose itself (no world-matrix refresh per bone), so
+ *   the cost is O(mapped bones); the caller refreshes world matrices once afterwards. Unmapped
+ *   children (fingers, hair) keep their local pose.
  */
 import * as THREE from "three";
 import { BODY_STATE_FLOATS, FRAME_FLOATS } from "./engine.js";
@@ -18,7 +21,7 @@ import type { RagdollSpec } from "./humanoid-ragdoll.js";
 
 interface Item {
   bone: THREE.Object3D;
-  /** Body the bone follows, or -1 for an unmapped node between mapped bones (keeps its local rotation). */
+  /** Body the bone follows (its key bone), or -1: folded or in between, it keeps its local rotation. */
   body: number;
   /** Rest offset: body-local rotation of the bone. */
   oq: THREE.Quaternion;
@@ -80,9 +83,10 @@ export class PoseBinding {
     const indexOf = new Map(ordered.map((node, i) => [node, i]));
     for (const node of ordered) {
       const m = mapped.get(node);
+      const isKey = m !== undefined && spec.bodies[m.body]!.bone === boneName(bones, node);
       this.items.push({
         bone: node,
-        body: m?.body ?? -1,
+        body: isKey ? m!.body : -1,
         oq: m?.oq ?? new THREE.Quaternion(),
         op: m?.op ?? new THREE.Vector3(),
         parent: node.parent ? (indexOf.get(node.parent) ?? -1) : -1,
@@ -162,4 +166,9 @@ function depth(o: THREE.Object3D): number {
 function isDescendant(node: THREE.Object3D, ancestor: THREE.Object3D): boolean {
   for (let p: THREE.Object3D | null = node; p; p = p.parent) if (p === ancestor) return true;
   return false;
+}
+
+function boneName(bones: ReadonlyMap<string, THREE.Object3D>, node: THREE.Object3D): string | null {
+  for (const [name, bone] of bones) if (bone === node) return name;
+  return null;
 }
