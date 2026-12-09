@@ -1,0 +1,381 @@
+/**
+ * The Box3D WASM module and its worlds. This is the only code that talks to the native API
+ * (native/rd_box3d.c); everything above it works with typed arrays and indices.
+ *
+ * Boundary contract: every value passed in is validated by the native shim (finite numbers, unit
+ * quaternions normalised within 1e-2, positive sizes, valid indices) and a rejection throws a
+ * PhysicsInputError here. Nothing reaches Box3D unchecked: its release build does not check input.
+ *
+ * Memory: each engine owns one scratch region in WASM memory (allocated once). Calls copy their
+ * inputs into it and results out of it; no call allocates on the JS or WASM heap per frame. The heap
+ * view is re-read on every call, because memory growth replaces the buffer.
+ */
+import createBox3DModule, { type Box3DModule } from "../wasm/box3d.mjs";
+
+export class PhysicsInputError extends Error {
+  constructor(
+    readonly operation: string,
+    readonly code: number
+  ) {
+    super(`waifu-physics: ${operation} rejected (${ERROR_TEXT[code] ?? `error ${code}`})`);
+    this.name = "PhysicsInputError";
+  }
+}
+
+const ERROR_TEXT: Record<number, string> = {
+  [-1]: "table full",
+  [-2]: "non-finite value",
+  [-3]: "quaternion not unit length",
+  [-4]: "invalid body or joint index",
+  [-5]: "invalid parameter",
+  [-6]: "invalid state"
+};
+
+/** Body state layout used by read/setBodies: position (3), rotation x y z w (4), linear (3) and angular (3) velocity. */
+export const BODY_STATE_FLOATS = 13;
+/** Frame layout used by track/pins: position (3), rotation x y z w (4). */
+export const FRAME_FLOATS = 7;
+/** Joint drive layout: target (spherical: quaternion x y z w; revolute: angle, 0, 0, 0), hertz, damping ratio. */
+export const DRIVE_FLOATS = 6;
+
+const SCRATCH_FLOATS = 4096;
+
+export type WasmSource = BufferSource | Response | PromiseLike<Response>;
+
+export interface LoadPhysicsEngineOptions {
+  /** The SIMD module bytes or response (preferred when the runtime supports wasm SIMD). */
+  simd: WasmSource | (() => WasmSource);
+  /** The scalar module bytes or response (runtimes without wasm SIMD). */
+  scalar: WasmSource | (() => WasmSource);
+  /** Force a build (tests); default: SIMD when supported. */
+  prefer?: "simd" | "scalar";
+}
+
+/** True when the runtime validates a wasm SIMD module (v128). */
+export function wasmSimdSupported(): boolean {
+  // (module (func (result v128) i32.const 0 i8x16.splat i8x16.popcnt))
+  const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]);
+  try {
+    return WebAssembly.validate(bytes);
+  } catch {
+    return false;
+  }
+}
+
+async function instantiate(source: WasmSource, imports: WebAssembly.Imports): Promise<WebAssembly.WebAssemblyInstantiatedSource> {
+  const resolved = await source;
+  if (typeof Response !== "undefined" && resolved instanceof Response) {
+    if (!resolved.ok) throw new Error(`waifu-physics: wasm fetch failed (${resolved.status} ${resolved.url})`);
+    if (typeof WebAssembly.instantiateStreaming === "function" && resolved.headers.get("content-type")?.startsWith("application/wasm")) {
+      return WebAssembly.instantiateStreaming(resolved, imports);
+    }
+    return WebAssembly.instantiate(await resolved.arrayBuffer(), imports);
+  }
+  return WebAssembly.instantiate(resolved as BufferSource, imports);
+}
+
+/** Loads and instantiates the module once; worlds are created from the returned engine. */
+export async function loadPhysicsEngine(options: LoadPhysicsEngineOptions): Promise<PhysicsEngine> {
+  const started = performance.now();
+  const build = options.prefer ?? (wasmSimdSupported() ? "simd" : "scalar");
+  const chosen = build === "simd" ? options.simd : options.scalar;
+  const source = typeof chosen === "function" ? chosen() : chosen;
+  let failure: unknown = null;
+  const module = await createBox3DModule({
+    instantiateWasm(imports, receive) {
+      instantiate(source, imports).then(
+        (result) => receive(result.instance, result.module),
+        (error: unknown) => {
+          failure = error;
+          receive(null as unknown as WebAssembly.Instance, null as unknown as WebAssembly.Module);
+        }
+      );
+      return {};
+    },
+    printErr: (text) => console.warn("[box3d]", text)
+  }).catch((error: unknown) => {
+    throw failure ?? error;
+  });
+  if (failure) throw failure;
+  return new PhysicsEngine(module, build, performance.now() - started);
+}
+
+export class PhysicsEngine {
+  private readonly scratch: number;
+  private disposed = false;
+  private readonly worlds = new Set<PhysicsWorld>();
+
+  constructor(
+    private readonly module: Box3DModule,
+    /** Which module build is running. */
+    readonly build: "simd" | "scalar",
+    /** Fetch + compile + instantiate time (ms). */
+    readonly loadMs: number
+  ) {
+    this.scratch = module._malloc(SCRATCH_FLOATS * 4);
+    if (!this.scratch) throw new Error("waifu-physics: scratch allocation failed");
+  }
+
+  /** WASM memory in use (bytes): the high-water mark, since wasm memory never shrinks. */
+  get memoryBytes(): number {
+    return this.module.HEAPF32.buffer.byteLength;
+  }
+
+  get worldCount(): number {
+    return this.worlds.size;
+  }
+
+  createWorld(options: WorldOptions = {}): PhysicsWorld {
+    if (this.disposed) throw new Error("waifu-physics: engine disposed");
+    const g = options.gravity ?? [0, -9.81, 0];
+    const subSteps = options.subSteps ?? 16;
+    const handle = this.call("rd_world_create", g[0], g[1], g[2], subSteps, options.contactHertz ?? 0, options.maxLinearSpeed ?? 0, options.constraintHertz ?? 0, options.constraintDamping ?? 0, options.enableSleep ? 1 : 0);
+    if (!handle) throw new PhysicsInputError("createWorld", -5);
+    const world = new PhysicsWorld(this, handle, () => this.worlds.delete(world));
+    this.worlds.add(world);
+    return world;
+  }
+
+  /** @internal */
+  call(name: string, ...args: number[]): number {
+    const fn = this.module[`_${name}` as `_rd_${string}`];
+    if (!fn) throw new Error(`waifu-physics: the module has no ${name}`);
+    return fn(...args);
+  }
+
+  /** @internal Copies values into scratch at a float offset; returns the byte pointer. */
+  put(offset: number, values: ArrayLike<number>, count = values.length): number {
+    if (offset + count > SCRATCH_FLOATS) throw new Error("waifu-physics: scratch overflow");
+    const heap = this.module.HEAPF32;
+    const base = this.scratch / 4 + offset;
+    if (values instanceof Float32Array) heap.set(count === values.length ? values : values.subarray(0, count), base);
+    else for (let i = 0; i < count; i++) heap[base + i] = values[i]!;
+    return this.scratch + offset * 4;
+  }
+
+  /** @internal */
+  pointer(offset: number): number {
+    return this.scratch + offset * 4;
+  }
+
+  /** @internal Copies count floats out of scratch at a float offset. */
+  take(offset: number, out: Float32Array, count = out.length): void {
+    const base = this.scratch / 4 + offset;
+    out.set(this.module.HEAPF32.subarray(base, base + count));
+  }
+
+  /** Destroys every world and frees the scratch region (the module stays loaded for the page). */
+  dispose(): void {
+    if (this.disposed) return;
+    for (const world of [...this.worlds]) world.dispose();
+    this.module._free(this.scratch);
+    this.disposed = true;
+  }
+}
+
+export interface WorldOptions {
+  gravity?: readonly [number, number, number];
+  /** Solver substeps per step (default 16). */
+  subSteps?: number;
+  /** Contact stiffness (Hz); 0 keeps Box3D's default. */
+  contactHertz?: number;
+  maxLinearSpeed?: number;
+  /** Joint constraint stiffness (Hz); Box3D clamps it at a quarter of the substep rate. 0: Box3D's default. */
+  constraintHertz?: number;
+  constraintDamping?: number;
+  enableSleep?: boolean;
+}
+
+export interface CapsuleOptions {
+  /** Capsule segment end points in body-local coordinates. */
+  c1: ArrayLike<number>;
+  c2: ArrayLike<number>;
+  radius: number;
+  density: number;
+  friction?: number;
+  linearDamping?: number;
+  angularDamping?: number;
+  bullet?: boolean;
+  kinematic?: boolean;
+}
+
+export interface RayHit {
+  body: number;
+  point: [number, number, number];
+  normal: [number, number, number];
+  fraction: number;
+}
+
+/** One Box3D world. Indices returned by add* calls address its bodies and joints. */
+export class PhysicsWorld {
+  private alive = true;
+  private readonly hit = new Float32Array(7);
+
+  constructor(
+    private readonly engine: PhysicsEngine,
+    private readonly handle: number,
+    private readonly onDispose: () => void
+  ) {}
+
+  get disposed(): boolean {
+    return !this.alive;
+  }
+
+  private check(operation: string, code: number): number {
+    if (code < 0) throw new PhysicsInputError(operation, code);
+    return code;
+  }
+
+  private live(): PhysicsEngine {
+    if (!this.alive) throw new Error("waifu-physics: world disposed");
+    return this.engine;
+  }
+
+  addStaticBox(frame: ArrayLike<number>, half: ArrayLike<number>, friction = 0.6): number {
+    const e = this.live();
+    return this.check("addStaticBox", e.call("rd_add_static_box", this.handle, e.put(0, frame, 7), e.put(8, half, 3), friction));
+  }
+
+  addCapsule(frame: ArrayLike<number>, o: CapsuleOptions): number {
+    const e = this.live();
+    const params = [o.c1[0]!, o.c1[1]!, o.c1[2]!, o.c2[0]!, o.c2[1]!, o.c2[2]!, o.radius, o.density, o.friction ?? 0.6, o.linearDamping ?? 0.05, o.angularDamping ?? 0.1, o.bullet ? 1 : 0];
+    return this.check("addCapsule", e.call("rd_add_capsule", this.handle, e.put(0, frame, 7), e.put(8, params), o.kinematic ? 1 : 0));
+  }
+
+  destroyBody(body: number): void {
+    this.check("destroyBody", this.live().call("rd_destroy_body", this.handle, body));
+  }
+
+  mass(body: number): number {
+    const m = this.live().call("rd_body_mass", this.handle, body);
+    if (m < 0) throw new PhysicsInputError("mass", -4);
+    return m;
+  }
+
+  /** frames: frame A then frame B (14 floats, body-local). */
+  addSpherical(a: number, b: number, frames: ArrayLike<number>, cone: number, twistLo: number, twistHi: number, friction: number): number {
+    const e = this.live();
+    return this.check("addSpherical", e.call("rd_add_spherical", this.handle, a, b, e.put(0, frames, 14), e.put(16, [cone, twistLo, twistHi, friction])));
+  }
+
+  addRevolute(a: number, b: number, frames: ArrayLike<number>, lower: number, upper: number, friction: number): number {
+    const e = this.live();
+    return this.check("addRevolute", e.call("rd_add_revolute", this.handle, a, b, e.put(0, frames, 14), e.put(16, [lower, upper, friction])));
+  }
+
+  disableCollision(a: number, b: number): number {
+    return this.check("disableCollision", this.live().call("rd_disable_collision", this.handle, a, b));
+  }
+
+  /** Sets the drives of joints [first, first + count) from DRIVE_FLOATS per joint. */
+  drive(first: number, count: number, drives: Float32Array): void {
+    const e = this.live();
+    this.check("drive", e.call("rd_drive", this.handle, first, count, e.put(0, drives, count * DRIVE_FLOATS)));
+  }
+
+  jointFriction(joint: number, torque: number): void {
+    this.check("jointFriction", this.live().call("rd_joint_friction", this.handle, joint, torque));
+  }
+
+  setKinematic(first: number, count: number, kinematic: boolean): void {
+    this.check("setKinematic", this.live().call("rd_set_kinematic", this.handle, first, count, kinematic ? 1 : 0));
+  }
+
+  /** Teleports bodies [first, first + count) to BODY_STATE_FLOATS states (pose and velocities). */
+  setBodies(first: number, count: number, states: Float32Array): void {
+    const e = this.live();
+    this.check("setBodies", e.call("rd_set_bodies", this.handle, first, count, e.put(0, states, count * BODY_STATE_FLOATS)));
+  }
+
+  /** Moves kinematic bodies toward target frames (FRAME_FLOATS each) over timeStep, with matching velocities. */
+  track(first: number, count: number, frames: Float32Array, timeStep: number): void {
+    const e = this.live();
+    this.check("track", e.call("rd_track", this.handle, first, count, e.put(0, frames, count * FRAME_FLOATS), timeStep));
+  }
+
+  /** Reads BODY_STATE_FLOATS per body for bodies [first, first + count) into out. */
+  read(first: number, count: number, out: Float32Array): void {
+    const e = this.live();
+    this.check("read", e.call("rd_read", this.handle, first, count, e.pointer(0)));
+    e.take(0, out, count * BODY_STATE_FLOATS);
+  }
+
+  /** Clamps body speeds (2 floats per body: linear m/s, angular rad/s; <= 0 none). Returns the number clamped. */
+  clampSpeeds(first: number, count: number, limits: Float32Array): number {
+    const e = this.live();
+    return this.check("clampSpeeds", e.call("rd_clamp_speeds", this.handle, first, count, e.put(0, limits, 2 * count)));
+  }
+
+  step(timeStep: number): void {
+    this.check("step", this.live().call("rd_step", this.handle, timeStep));
+  }
+
+  /** Box3D's own timing of the last step (ms). */
+  profileStepMs(): number {
+    return this.live().call("rd_profile_step_ms", this.handle);
+  }
+
+  awakeBodyCount(): number {
+    return this.check("awakeBodyCount", this.live().call("rd_awake_body_count", this.handle));
+  }
+
+  /** Attaches the grab ("hand of god") to a body-local point, its anchor at target. */
+  grab(body: number, local: ArrayLike<number>, target: ArrayLike<number>, hertz: number, damping: number, maxForce: number, maxTorque: number): void {
+    const e = this.live();
+    const params = [local[0]!, local[1]!, local[2]!, target[0]!, target[1]!, target[2]!, hertz, damping, maxForce, maxTorque];
+    this.check("grab", e.call("rd_grab", this.handle, body, e.put(0, params)));
+  }
+
+  grabMove(x: number, y: number, z: number, timeStep: number): void {
+    this.check("grabMove", this.live().call("rd_grab_move", this.handle, x, y, z, timeStep));
+  }
+
+  grabTune(hertz: number, damping: number, maxForce: number): void {
+    this.check("grabTune", this.live().call("rd_grab_tune", this.handle, hertz, damping, maxForce));
+  }
+
+  grabForce(): number {
+    return this.live().call("rd_grab_force", this.handle);
+  }
+
+  release(): void {
+    this.live().call("rd_release", this.handle);
+  }
+
+  /** A support pin on a body: a kinematic anchor with capped linear/angular springs. Returns its slot. */
+  pin(body: number, frame: ArrayLike<number>, linHertz: number, angHertz: number, damping: number, maxForce: number, maxTorque: number): number {
+    const e = this.live();
+    return this.check("pin", e.call("rd_pin", this.handle, body, e.put(0, frame, 7), e.put(8, [linHertz, angHertz, damping, maxForce, maxTorque])));
+  }
+
+  pinUpdate(pin: number, frame: ArrayLike<number>, timeStep: number, maxForce: number, maxTorque: number): void {
+    const e = this.live();
+    this.check("pinUpdate", e.call("rd_pin_update", this.handle, pin, e.put(0, frame, 7), timeStep, maxForce, maxTorque));
+  }
+
+  pinForce(pin: number): number {
+    const f = this.live().call("rd_pin_force", this.handle, pin);
+    if (f < 0) throw new PhysicsInputError("pinForce", -4);
+    return f;
+  }
+
+  /** Closest hit of a ray (origin, translation) against ragdoll bodies, or null. */
+  raycast(origin: ArrayLike<number>, translation: ArrayLike<number>): RayHit | null {
+    const e = this.live();
+    e.put(0, origin, 3);
+    e.put(3, translation, 3);
+    const body = e.call("rd_raycast", this.handle, e.pointer(0), e.pointer(8));
+    if (body === -1) return null;
+    this.check("raycast", body);
+    e.take(8, this.hit, 7);
+    const h = this.hit;
+    return { body, point: [h[0]!, h[1]!, h[2]!], normal: [h[3]!, h[4]!, h[5]!], fraction: h[6]! };
+  }
+
+  dispose(): void {
+    if (!this.alive) return;
+    this.engine.call("rd_world_destroy", this.handle);
+    this.alive = false;
+    this.onDispose();
+  }
+}

@@ -1,0 +1,244 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import * as THREE from "three";
+import {
+  BODY_STATE_FLOATS,
+  buildRagdollSpec,
+  DEFAULT_HIP_RANGE,
+  FRAME_FLOATS,
+  loadPhysicsEngine,
+  PhysicsInputError,
+  PoseBinding,
+  Ragdoll,
+  RagdollSpecError,
+  type PhysicsEngine
+} from "../src/index.js";
+import { syntheticHumanoid, type SyntheticOptions } from "./synthetic-humanoid.js";
+
+const wasm = (name: string) => readFile(new URL(`../wasm/${name}`, import.meta.url));
+const engines = new Map<string, Promise<PhysicsEngine>>();
+function engine(build: "simd" | "scalar" = "simd"): Promise<PhysicsEngine> {
+  let e = engines.get(build);
+  if (!e) {
+    e = loadPhysicsEngine({ simd: () => wasm("box3d.simd.wasm"), scalar: () => wasm("box3d.scalar.wasm"), prefer: build });
+    engines.set(build, e);
+  }
+  return e;
+}
+
+function rig(options: SyntheticOptions = {}) {
+  const h = syntheticHumanoid(options);
+  const spec = buildRagdollSpec(h.bones, [h.mesh], h.root);
+  return { ...h, spec };
+}
+
+function restFrames(spec: ReturnType<typeof rig>["spec"], scale = 1, lift = 0): Float32Array {
+  const out = new Float32Array(spec.bodies.length * FRAME_FLOATS);
+  spec.bodies.forEach((b, i) => {
+    out.set([b.position.x * scale, b.position.y * scale - spec.soleY * scale + lift, b.position.z * scale, b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w], i * FRAME_FLOATS);
+  });
+  return out;
+}
+
+test("both module builds load and create worlds", async () => {
+  for (const build of ["simd", "scalar"] as const) {
+    const e = await engine(build);
+    assert.equal(e.build, build);
+    const w = e.createWorld();
+    assert.ok(w.addStaticBox([0, -0.5, 0, 0, 0, 0, 1], [5, 0.5, 5]) >= 0);
+    w.dispose();
+    assert.equal(e.worldCount, 0);
+  }
+});
+
+test("the boundary rejects non-finite values, bad quaternions, bad indices and sizes", async () => {
+  const e = await engine();
+  const w = e.createWorld();
+  const capsule = { c1: [0, 0, 0], c2: [0, 0.2, 0], radius: 0.05, density: 1000 };
+  assert.throws(() => w.addCapsule([Number.NaN, 0, 0, 0, 0, 0, 1], capsule), (err: unknown) => err instanceof PhysicsInputError && err.code === -2);
+  assert.throws(() => w.addCapsule([0, 0, 0, 0, 0, 0, 2], capsule), (err: unknown) => err instanceof PhysicsInputError && err.code === -3);
+  assert.throws(() => w.addCapsule([0, 0, 0, 0, 0, 0, 1], { ...capsule, radius: 0 }), (err: unknown) => err instanceof PhysicsInputError && err.code === -5);
+  assert.throws(() => w.addCapsule([0, 0, 0, 0, 0, 0, 1], { ...capsule, c2: [0, Infinity, 0] }), PhysicsInputError);
+  // Near-unit quaternions are normalised (decomposed world rotations of scaled parents).
+  const a = w.addCapsule([0, 1, 0, 0, 0, 0, 1.005], capsule);
+  const b = w.addCapsule([0, 1.3, 0, 0, 0, 0, 1], capsule);
+  const out = new Float32Array(BODY_STATE_FLOATS);
+  w.read(a, 1, out);
+  assert.ok(Math.abs(Math.hypot(out[3]!, out[4]!, out[5]!, out[6]!) - 1) < 1e-6);
+  assert.throws(() => w.addSpherical(a, 99, new Array(14).fill(0).map((_, i) => (i % 7 === 6 ? 1 : 0)), 1, -1, 1, 0), (err: unknown) => err instanceof PhysicsInputError && err.code === -4);
+  assert.throws(() => w.addSpherical(a, b, new Array(14).fill(0).map((_, i) => (i % 7 === 6 ? 1 : 0)), 1, 1, -1, 0), PhysicsInputError);
+  assert.throws(() => w.step(Number.NaN), PhysicsInputError);
+  assert.throws(() => w.step(0), PhysicsInputError);
+  assert.throws(() => w.raycast([0, 0, Number.NaN], [0, 0, 1]), PhysicsInputError);
+  assert.throws(() => w.read(0, 99, new Float32Array(99 * BODY_STATE_FLOATS)), PhysicsInputError);
+  // A rejected batch changes nothing.
+  const states = new Float32Array(2 * BODY_STATE_FLOATS);
+  states.set([0, 5, 0, 0, 0, 0, 1], 0);
+  states.set([0, 5, 0, 0, 0, 0, 1, Number.NaN], BODY_STATE_FLOATS);
+  assert.throws(() => w.setBodies(a, 2, states), PhysicsInputError);
+  w.read(a, 1, out);
+  assert.ok(Math.abs(out[1]! - 1) < 1e-6);
+  w.dispose();
+  assert.throws(() => w.step(1 / 60), /disposed/);
+});
+
+test("spec: 16 bodies and 15 joints on a full rig; 15/14 without a chest; fallbacks for missing parts", () => {
+  const full = rig();
+  assert.equal(full.spec.bodies.length, 16);
+  assert.equal(full.spec.joints.length, 15);
+  const noChest = rig({ chest: false });
+  assert.equal(noChest.spec.bodies.length, 15);
+  assert.equal(noChest.spec.joints.length, 14);
+  const bare = rig({ neck: false, toes: false, middleFinger: false, footVertices: false });
+  assert.equal(bare.spec.bodies.length, 16);
+  const hand = bare.spec.bodies[bare.spec.index.get("handL")!]!;
+  const foot = bare.spec.bodies[bare.spec.index.get("footL")!]!;
+  assert.ok(hand.notes.includes("fingerless-or-no-middle"));
+  assert.ok(foot.notes.includes("no-foot-verts"));
+  const missing = syntheticHumanoid();
+  missing.bones.delete("leftFoot");
+  assert.throws(() => buildRagdollSpec(missing.bones, [missing.mesh], missing.root), RagdollSpecError);
+});
+
+test("spec: frames orthonormal, hinge limits include straight, shares sum to 1, T and A poses agree", () => {
+  const t = rig({ pose: "T" }).spec;
+  const a = rig({ pose: "A" }).spec;
+  for (const spec of [t, a]) {
+    assert.ok(Math.abs(spec.bodies.reduce((s, b) => s + b.massShare, 0) - 1) < 1e-9);
+    for (const j of spec.joints) {
+      for (const f of [j.frameA, j.frameB]) assert.ok(Math.abs(f.quaternion.length() - 1) < 1e-6);
+      if (j.type === "revolute") {
+        assert.ok(j.lower <= 1e-9 && j.upper > 0, `${j.name} limits ${j.lower}..${j.upper}`);
+      }
+    }
+    assert.ok(spec.crown > 1.45 && spec.crown < 1.75, `crown ${spec.crown}`);
+  }
+  // Anatomical-neutral frames: the shoulder cone axis is the same direction in T and A pose.
+  const coneAxis = (spec: typeof t, name: string) => {
+    const j = spec.joints.find((x) => x.name === name)!;
+    const parent = spec.bodies[j.parent]!;
+    return new THREE.Vector3(0, 0, 1).applyQuaternion(parent.quaternion.clone().multiply(j.frameA.quaternion));
+  };
+  assert.ok(coneAxis(t, "upperArmL").angleTo(coneAxis(a, "upperArmL")) < 1e-3);
+});
+
+test("spec is in root units: the same at any root scale and heading", () => {
+  const one = rig();
+  const two = syntheticHumanoid();
+  two.root.scale.setScalar(2.5);
+  two.root.rotation.y = 1.1;
+  two.root.position.set(3, 0.2, -1);
+  two.root.updateMatrixWorld(true);
+  const spec2 = buildRagdollSpec(two.bones, [two.mesh], two.root);
+  one.spec.bodies.forEach((b, i) => {
+    const c = spec2.bodies[i]!;
+    assert.ok(b.position.distanceTo(c.position) < 1e-5);
+    assert.ok(b.c2.distanceTo(c.c2) < 1e-5);
+    assert.ok(Math.abs(b.radius - c.radius) < 1e-6);
+  });
+});
+
+function simulate(e: PhysicsEngine, spec: ReturnType<typeof rig>["spec"], frames: number, grab: string | null, massKg = 55) {
+  const w = e.createWorld({ subSteps: 16, maxLinearSpeed: 40, constraintHertz: 240, constraintDamping: 2 });
+  w.addStaticBox([0, -0.5, 0, 0, 0, 0, 1], [20, 0.5, 20], 0.8);
+  const start = restFrames(spec, 1, 0.002);
+  const rd = new Ragdoll(w, spec, { scale: 1, massKg, frames: start, kinematic: false });
+  const hertz = new Float32Array(spec.joints.length).fill(8);
+  const damping = new Float32Array(spec.joints.length).fill(1);
+  let maxSep = 0;
+  let hash = 0x811c9dc5;
+  const p = new THREE.Vector3();
+  const q = new THREE.Quaternion();
+  const target = new THREE.Vector3();
+  if (grab) {
+    const bi = spec.index.get(grab as never)!;
+    rd.bodyPose(bi, p, q);
+    rd.grab(bi, p.clone(), { hertz: 4, damping: 0.9, forceScale: 3 });
+    target.copy(p);
+  }
+  for (let f = 0; f < frames; f++) {
+    if (grab) {
+      target.y = Math.min(target.y + 0.02, 2.4);
+      rd.grabMove(target, 1 / 60);
+    }
+    rd.support(start.subarray(0, FRAME_FLOATS), grab ? 0 : 1, 1 / 60);
+    rd.drive(start, hertz, damping, DEFAULT_HIP_RANGE);
+    w.step(1 / 60);
+    rd.clampSpeeds(0, 30);
+    rd.read();
+    if (f > frames - 60) maxSep = Math.max(maxSep, ...rd.separations());
+    const u = new Uint32Array(rd.state.buffer);
+    for (let i = 0; i < u.length; i++) hash = Math.imul(hash ^ u[i]!, 16777619) >>> 0;
+  }
+  const health = rd.stateHealth();
+  w.dispose();
+  return { maxSep, hash, health, mass: rd.mass, rd };
+}
+
+test("a supported ragdoll stands still at the drive target; a hand lift hangs her with millimetre joint stretch", async () => {
+  const e = await engine();
+  const { spec } = rig();
+  const stand = simulate(e, spec, 120, null);
+  assert.ok(stand.health.finite);
+  assert.ok(Math.abs(stand.mass - 55) < 1e-3, `mass ${stand.mass}`);
+  assert.ok(stand.health.maxLinear < 0.2, `standing drift speed ${stand.health.maxLinear}`);
+  const lift = simulate(e, spec, 240, "handR");
+  assert.ok(lift.health.finite);
+  assert.ok(lift.maxSep < 0.01, `hold stretch ${lift.maxSep} m`);
+});
+
+test("simulation is bit-identical on rerun, and the SIMD and scalar builds agree", async () => {
+  const { spec } = rig({ pose: "A" });
+  const a = simulate(await engine("simd"), spec, 120, "footL");
+  const b = simulate(await engine("simd"), spec, 120, "footL");
+  const c = simulate(await engine("scalar"), spec, 120, "footL");
+  assert.equal(a.hash, b.hash);
+  assert.equal(a.hash, c.hash);
+});
+
+test("raycast picks the capsule it passes through", async () => {
+  const e = await engine();
+  const { spec } = rig();
+  const w = e.createWorld();
+  const frames = restFrames(spec);
+  new Ragdoll(w, spec, { scale: 1, massKg: 55, frames });
+  const head = spec.index.get("head")!;
+  const hy = frames[head * FRAME_FLOATS + 1]! + 0.1;
+  const hit = w.raycast([0, hy, 3], [0, 0, -6]);
+  assert.equal(hit?.body, head);
+  assert.equal(w.raycast([3, 5, 3], [0, 0, -6]), null);
+  w.dispose();
+});
+
+test("pose binding: reading the rest pose gives the body frames; writing them back changes no bone", () => {
+  const h = syntheticHumanoid({ pose: "A" });
+  h.root.scale.setScalar(1.3);
+  h.root.rotation.y = 0.7;
+  h.root.updateMatrixWorld(true);
+  const spec = buildRagdollSpec(h.bones, [h.mesh], h.root);
+  const binding = new PoseBinding(spec, h.bones, h.root);
+  const frames = new Float32Array(spec.bodies.length * FRAME_FLOATS);
+  binding.readFrames(frames);
+  const rootQ = h.root.quaternion;
+  spec.bodies.forEach((b, i) => {
+    const p = b.position.clone().multiplyScalar(1.3).applyQuaternion(rootQ);
+    const q = rootQ.clone().multiply(b.quaternion);
+    const o = i * FRAME_FLOATS;
+    assert.ok(p.distanceTo(new THREE.Vector3(frames[o], frames[o + 1], frames[o + 2])) < 1e-5);
+    assert.ok(q.angleTo(new THREE.Quaternion(frames[o + 3], frames[o + 4], frames[o + 5], frames[o + 6])) < 1e-4);
+  });
+  const before = [...h.bones.values()].map((bone) => [bone.position.clone(), bone.quaternion.clone()] as const);
+  // Rotate the hips frame and write it: hips and its descendants rotate rigidly with it.
+  binding.write(frames, 1, 1.3, FRAME_FLOATS);
+  [...h.bones.values()].forEach((bone, i) => {
+    assert.ok(bone.quaternion.angleTo(before[i]![1]) < 1e-4, `${bone.name} rotated`);
+    assert.ok(bone.position.distanceTo(before[i]![0]) < 1e-5, `${bone.name} moved`);
+  });
+  // Half weight from a turned pelvis: the hips rotate half way.
+  const turned = frames.slice();
+  const q = new THREE.Quaternion(turned[3], turned[4], turned[5], turned[6]).premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), 0.4));
+  turned.set([q.x, q.y, q.z, q.w], 3);
+  binding.write(turned, 0.5, 1.3, FRAME_FLOATS);
+  assert.ok(Math.abs(h.bones.get("hips")!.quaternion.angleTo(before[0]![1]) - 0.2) < 1e-3);
+});

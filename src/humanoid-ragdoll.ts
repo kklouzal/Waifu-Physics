@@ -1,0 +1,507 @@
+/**
+ * Humanoid ragdoll generator: capsules, joints, limits and mass shares from any humanoid skeleton
+ * (VRM humanoid bone names) and its skinned meshes, in the rest pose.
+ *
+ * Everything is expressed in the avatar root's local space ("root units"): the spec does not change
+ * when the root moves, turns about the vertical or scales uniformly. Multiply lengths by the root's
+ * world scale to place it (see Ragdoll). The root's up axis must be world up.
+ *
+ * Bodies come from the humanoid map only (no bone-name heuristics): hips, spine, chest (when the rig
+ * has a chest or upperChest), head (on the neck when present), and per side upper arm, forearm, hand,
+ * thigh, shin and foot: 16 bodies, 15 without a chest. Missing optional bones have explicit branches.
+ */
+import * as THREE from "three";
+
+/** Joint groups (muscle tone is set per group). */
+export type JointGroup = "spine" | "neck" | "shoulder" | "elbow" | "wrist" | "hip" | "knee" | "ankle";
+export const JOINT_GROUPS: readonly JointGroup[] = ["spine", "neck", "shoulder", "elbow", "wrist", "hip", "knee", "ankle"];
+
+export type BodyKind = "torso" | "head" | "limb" | "hand" | "foot";
+export type BodyName =
+  | "hips" | "spine" | "chest" | "head"
+  | "upperArmL" | "lowerArmL" | "handL" | "upperLegL" | "lowerLegL" | "footL"
+  | "upperArmR" | "lowerArmR" | "handR" | "upperLegR" | "lowerLegR" | "footR";
+
+type Neutral = "up" | "armNeutral" | "legNeutral" | "childRest";
+interface JointRow {
+  type: "sph" | "hinge";
+  group: JointGroup;
+  neutral?: Neutral;
+  /** Degrees. */
+  cone?: number;
+  twist?: number;
+  axis?: "elbow" | "knee";
+  flexMax?: number;
+}
+interface BodyRow {
+  name: BodyName;
+  bone: string;
+  parent: BodyName | null;
+  kind: BodyKind;
+  /** +1 left, -1 right, 0 centre. */
+  side: number;
+  /** Humanoid bones that ride rigidly on this body. */
+  fold: string[];
+  joint?: JointRow;
+}
+
+const SIDES: ReadonlyArray<readonly ["left" | "right", "L" | "R", number]> = [
+  ["left", "L", 1],
+  ["right", "R", -1]
+];
+
+function bodyTable(has: (bone: string) => boolean): BodyRow[] {
+  const chestBone = has("chest") ? "chest" : has("upperChest") ? "upperChest" : null;
+  const torsoTop: BodyName = chestBone ? "chest" : "spine";
+  const rows: BodyRow[] = [
+    { name: "hips", bone: "hips", parent: null, kind: "torso", side: 0, fold: [] },
+    { name: "spine", bone: "spine", parent: "hips", kind: "torso", side: 0, fold: [], joint: { type: "sph", group: "spine", neutral: "up", cone: 30, twist: 25 } }
+  ];
+  if (chestBone) {
+    rows.push({
+      name: "chest", bone: chestBone, parent: "spine", kind: "torso", side: 0,
+      fold: ["upperChest", "leftShoulder", "rightShoulder"].filter((bone) => bone !== chestBone),
+      joint: { type: "sph", group: "spine", neutral: "up", cone: 25, twist: 20 }
+    });
+  } else rows[1]!.fold = ["leftShoulder", "rightShoulder"];
+  rows.push({ name: "head", bone: has("neck") ? "neck" : "head", parent: torsoTop, kind: "head", side: 0, fold: ["head", "jaw", "leftEye", "rightEye"], joint: { type: "sph", group: "neck", neutral: "up", cone: 40, twist: 55 } });
+  for (const [side, S, sign] of SIDES) {
+    rows.push(
+      { name: `upperArm${S}`, bone: `${side}UpperArm`, parent: torsoTop, kind: "limb", side: sign, fold: [], joint: { type: "sph", group: "shoulder", neutral: "armNeutral", cone: 100, twist: 70 } },
+      { name: `lowerArm${S}`, bone: `${side}LowerArm`, parent: `upperArm${S}`, kind: "limb", side: sign, fold: [], joint: { type: "hinge", group: "elbow", axis: "elbow", flexMax: 145 } },
+      { name: `hand${S}`, bone: `${side}Hand`, parent: `lowerArm${S}`, kind: "hand", side: sign, fold: [], joint: { type: "sph", group: "wrist", neutral: "childRest", cone: 70, twist: 50 } },
+      { name: `upperLeg${S}`, bone: `${side}UpperLeg`, parent: "hips", kind: "limb", side: sign, fold: [], joint: { type: "sph", group: "hip", neutral: "legNeutral", cone: 75, twist: 35 } },
+      { name: `lowerLeg${S}`, bone: `${side}LowerLeg`, parent: `upperLeg${S}`, kind: "limb", side: sign, fold: [], joint: { type: "hinge", group: "knee", axis: "knee", flexMax: 150 } },
+      { name: `foot${S}`, bone: `${side}Foot`, parent: `lowerLeg${S}`, kind: "foot", side: sign, fold: [`${side}Toes`], joint: { type: "sph", group: "ankle", neutral: "childRest", cone: 35, twist: 20 } }
+    );
+  }
+  return rows;
+}
+
+const LIMB_END: Partial<Record<BodyName, string>> = {
+  upperArmL: "leftLowerArm", lowerArmL: "leftHand", upperLegL: "leftLowerLeg", lowerLegL: "leftFoot",
+  upperArmR: "rightLowerArm", lowerArmR: "rightHand", upperLegR: "rightLowerLeg", lowerLegR: "rightFoot"
+};
+const FINGER_PREFIX = /^(left|right)(Thumb|Index|Middle|Ring|Little)/;
+const REQUIRED_BONES = ["hips", "spine", "head", "leftUpperArm", "leftLowerArm", "leftHand", "rightUpperArm", "rightLowerArm", "rightHand", "leftUpperLeg", "leftLowerLeg", "leftFoot", "rightUpperLeg", "rightLowerLeg", "rightFoot"];
+const DEG = Math.PI / 180;
+const UP = new THREE.Vector3(0, 1, 0);
+
+/** de Leva (1996) female segment mass fractions. A missing chest folds its share into the spine. */
+const DE_LEVA: Record<string, number> = { hips: 0.1247, spine: 0.1465, chest: 0.1545, head: 0.0668, upperArm: 0.0255, lowerArm: 0.0138, hand: 0.0056, upperLeg: 0.1478, lowerLeg: 0.0481, foot: 0.0129 };
+
+export interface RagdollBody {
+  name: BodyName;
+  /** Key humanoid bone: the body frame is this bone's rest frame. */
+  bone: string;
+  kind: BodyKind;
+  side: number;
+  /** Humanoid bones that ride rigidly on this body (present in the rig). */
+  fold: string[];
+  parentIndex: number;
+  /** Rest frame (root units, root-local). */
+  position: THREE.Vector3;
+  quaternion: THREE.Quaternion;
+  /** Capsule segment (body-local, root units) and radius. */
+  c1: THREE.Vector3;
+  c2: THREE.Vector3;
+  radius: number;
+  /** Share of the total mass (sums to 1). */
+  massShare: number;
+  /** Skinned vertices used for the capsule; notes on fallbacks taken. */
+  points: number;
+  notes: string[];
+}
+
+export interface RagdollJoint {
+  name: BodyName;
+  type: "spherical" | "revolute";
+  group: JointGroup;
+  parent: number;
+  child: number;
+  /** Joint frames, body-local (root units). Spherical: cone about frame A z, twist about frame B z. Revolute: hinge about z. */
+  frameA: { position: THREE.Vector3; quaternion: THREE.Quaternion };
+  frameB: { position: THREE.Vector3; quaternion: THREE.Quaternion };
+  /** Radians. Spherical: cone half-angle and symmetric twist; revolute: lower/upper. */
+  cone: number;
+  twist: number;
+  lower: number;
+  upper: number;
+}
+
+export interface RagdollSpec {
+  bodies: RagdollBody[];
+  joints: RagdollJoint[];
+  index: ReadonlyMap<BodyName, number>;
+  /** Character axes (root-local): left, forward, up. */
+  axes: { left: THREE.Vector3; forward: THREE.Vector3; up: THREE.Vector3 };
+  /** Head bone height above the lower ankle (root units). */
+  height: number;
+  /** Crown (top of head) above the lowest sole (root units). */
+  crown: number;
+  /** Lowest sole height (root units, root-local y). */
+  soleY: number;
+  /** Required bones that are missing (the spec is empty when any is). */
+  missing: string[];
+}
+
+export class RagdollSpecError extends Error {
+  constructor(message: string) {
+    super(`ragdoll spec: ${message}`);
+    this.name = "RagdollSpecError";
+  }
+}
+
+export interface BuildRagdollSpecOptions {
+  /** At most this many skinned vertices are scanned (evenly strided); default 120000. */
+  maxVertices?: number;
+}
+
+function pct(values: readonly number[], p: number): number {
+  if (!values.length) return Number.NaN;
+  const s = Float64Array.from(values).sort();
+  return s[Math.min(s.length - 1, Math.max(0, Math.round(p * (s.length - 1))))]!;
+}
+
+function frameQuat(z: THREE.Vector3, xHint: THREE.Vector3): THREE.Quaternion {
+  const x = xHint.clone().addScaledVector(z, -xHint.dot(z));
+  if (x.lengthSq() < 1e-6) x.set(1, 0, 0).addScaledVector(z, -z.x);
+  x.normalize();
+  const y = new THREE.Vector3().crossVectors(z, x);
+  return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
+}
+
+const swing = (from: THREE.Vector3, to: THREE.Vector3) => new THREE.Quaternion().setFromUnitVectors(from.clone().normalize(), to.clone().normalize());
+
+/**
+ * Builds the spec from humanoid bones in their rest pose (world matrices current) and the body's
+ * skinned meshes (not clothing or accessories). `root` defines root units: its world scale and
+ * heading are divided out. Throws RagdollSpecError when the rig lacks a required bone or yields a
+ * non-finite or empty body (such a spec must never reach the engine).
+ */
+export function buildRagdollSpec(
+  humanBones: ReadonlyMap<string, THREE.Object3D>,
+  meshes: readonly THREE.SkinnedMesh[],
+  root: THREE.Object3D,
+  options: BuildRagdollSpecOptions = {}
+): RagdollSpec {
+  const missing = REQUIRED_BONES.filter((bone) => !humanBones.has(bone));
+  if (missing.length) throw new RagdollSpecError(`missing humanoid bones ${missing.join(", ")}`);
+  const has = (bone: string) => humanBones.has(bone);
+  const rows = bodyTable(has).filter((row) => has(row.bone));
+  root.updateMatrixWorld(true);
+  const toRoot = root.matrixWorld.clone().invert();
+  const rootQuatInv = root.getWorldQuaternion(new THREE.Quaternion()).invert();
+  const boneP = (name: string) => humanBones.get(name)!.getWorldPosition(new THREE.Vector3()).applyMatrix4(toRoot);
+  const boneQ = (name: string) => rootQuatInv.clone().multiply(humanBones.get(name)!.getWorldQuaternion(new THREE.Quaternion())).normalize();
+
+  const L = boneP("leftUpperLeg").sub(boneP("rightUpperLeg")).setY(0);
+  if (!(L.lengthSq() > 0)) throw new RagdollSpecError("the hips have no left-right extent");
+  L.normalize();
+  const F = new THREE.Vector3().crossVectors(L, UP).normalize();
+  const height = boneP("head").y - Math.min(boneP("leftFoot").y, boneP("rightFoot").y);
+  if (!(height > 0)) throw new RagdollSpecError(`non-positive standing height ${height}`);
+
+  // Bone -> body ownership. strict: humanoid bones of the body (key, fold, fingers); loose: other descendants.
+  const keyOf = new Map<THREE.Object3D, number>();
+  const strictOf = new Map<THREE.Object3D, number>();
+  rows.forEach((row, i) => {
+    const bone = humanBones.get(row.bone)!;
+    keyOf.set(bone, i);
+    strictOf.set(bone, i);
+    for (const fold of row.fold) if (has(fold)) strictOf.set(humanBones.get(fold)!, i);
+  });
+  for (const [name, bone] of humanBones) {
+    const m = FINGER_PREFIX.exec(name);
+    if (!m) continue;
+    const hand = rows.findIndex((row) => row.bone === `${m[1]}Hand`);
+    if (hand >= 0) strictOf.set(bone, hand);
+  }
+  const ownerCache = new Map<THREE.Object3D, { body: number; strict: boolean }>();
+  const ownerOf = (bone: THREE.Object3D) => {
+    const cached = ownerCache.get(bone);
+    if (cached) return cached;
+    const strict = strictOf.get(bone);
+    let owner = strict ?? -1;
+    if (owner < 0) {
+      // Unmapped bones (hair, skirt, twist helpers) belong loosely to the nearest body ancestor.
+      let b: THREE.Object3D | null = bone;
+      while (b && !keyOf.has(b) && !strictOf.has(b)) b = b.parent;
+      owner = b ? (strictOf.get(b) ?? keyOf.get(b) ?? -1) : -1;
+    }
+    const result = { body: owner, strict: strict !== undefined };
+    ownerCache.set(bone, result);
+    return result;
+  };
+
+  // Skinned rest-pose vertices by dominant bone (root units).
+  const pts = rows.map(() => ({ strict: [] as number[], loose: [] as number[] }));
+  const total = meshes.reduce((sum, mesh) => sum + mesh.geometry.attributes.position!.count, 0);
+  const stride = Math.max(1, Math.ceil(total / (options.maxVertices ?? 120000)));
+  const v = new THREE.Vector3();
+  for (const mesh of meshes) {
+    const g = mesh.geometry;
+    const si = g.attributes.skinIndex;
+    const sw = g.attributes.skinWeight;
+    if (!si || !sw || !mesh.skeleton) continue;
+    mesh.updateMatrixWorld(true);
+    const count = g.attributes.position!.count;
+    for (let i = 0; i < count; i += stride) {
+      let best = 0;
+      let bestWeight = -1;
+      for (let k = 0; k < 4; k++) {
+        const w = sw.getComponent(i, k);
+        if (w > bestWeight) {
+          bestWeight = w;
+          best = si.getComponent(i, k);
+        }
+      }
+      const bone = mesh.skeleton.bones[best];
+      if (!bone) continue;
+      const owner = ownerOf(bone);
+      if (owner.body < 0) continue;
+      mesh.getVertexPosition(i, v);
+      v.applyMatrix4(mesh.matrixWorld).applyMatrix4(toRoot);
+      const bucket = pts[owner.body]!;
+      (owner.strict ? bucket.strict : bucket.loose).push(v.x, v.y, v.z);
+    }
+  }
+  const pointsOf = (i: number, min = 60): THREE.Vector3[] => {
+    const bucket = pts[i]!;
+    const p = bucket.strict.length / 3 >= min ? bucket.strict : bucket.strict.concat(bucket.loose);
+    const out: THREE.Vector3[] = [];
+    for (let k = 0; k < p.length; k += 3) out.push(new THREE.Vector3(p[k], p[k + 1], p[k + 2]));
+    return out;
+  };
+
+  const s16 = height / 1.6;
+  let crownY = -Infinity;
+  const bodies: RagdollBody[] = rows.map((row, i) => {
+    const pos = boneP(row.bone);
+    const quat = boneQ(row.bone);
+    const inv = quat.clone().invert();
+    const toLocal = (w: THREE.Vector3) => w.clone().sub(pos).applyQuaternion(inv);
+    const P = pointsOf(i);
+    let c1: THREE.Vector3;
+    let c2: THREE.Vector3;
+    let radius: number;
+    const notes: string[] = [];
+    if (row.kind === "torso") {
+      const src = P.length ? P : [pos.clone()];
+      if (!P.length) notes.push("no-verts");
+      const lat = src.map((p) => p.dot(L));
+      const fwd = src.map((p) => p.dot(F));
+      const up = src.map((p) => p.y);
+      const halfW = (pct(lat, 0.9) - pct(lat, 0.1)) / 2;
+      const depth = pct(fwd, 0.9) - pct(fwd, 0.1);
+      radius = THREE.MathUtils.clamp(0.45 * depth, 0.05 * s16, 0.2 * s16);
+      const half = Math.max(halfW - radius, 0.01 * s16);
+      const centre = L.clone().multiplyScalar(pct(lat, 0.5)).addScaledVector(F, pct(fwd, 0.5));
+      // The hips capsule sits at the hip bone height; spine/chest at the middle of their own vertices.
+      const c = centre.addScaledVector(UP, row.name === "hips" ? pos.y : pct(up, 0.5));
+      c1 = toLocal(c.clone().addScaledVector(L, half));
+      c2 = toLocal(c.clone().addScaledVector(L, -half));
+    } else if (row.kind === "limb") {
+      const end = boneP(LIMB_END[row.name]!);
+      const dir = end.clone().sub(pos);
+      const len = dir.length();
+      dir.normalize();
+      const d: number[] = [];
+      for (const p of P) {
+        const rel = p.clone().sub(pos);
+        const t = rel.dot(dir) / len;
+        if (t > 0.2 && t < 0.8) d.push(rel.addScaledVector(dir, -rel.dot(dir)).length());
+      }
+      radius = THREE.MathUtils.clamp(pct(d, 0.5), 0.015 * s16, 0.3 * len);
+      if (!Number.isFinite(radius)) {
+        radius = 0.12 * len;
+        notes.push("no-verts");
+      }
+      c1 = toLocal(pos.clone().addScaledVector(dir, 0.5 * radius));
+      c2 = toLocal(pos.clone().addScaledVector(dir, len - 0.5 * radius));
+    } else if (row.kind === "hand") {
+      const side = row.bone.startsWith("left") ? "left" : "right";
+      const mid = has(`${side}MiddleProximal`) ? boneP(`${side}MiddleProximal`) : null;
+      const centroid = P.reduce((sum, p) => sum.add(p), new THREE.Vector3()).multiplyScalar(1 / Math.max(1, P.length));
+      if (!mid) notes.push("fingerless-or-no-middle");
+      let dir = (mid ?? centroid).clone().sub(pos);
+      if (dir.lengthSq() < 1e-10) {
+        // No middle finger and no vertices: continue the forearm.
+        dir = pos.clone().sub(boneP(`${side}LowerArm`));
+        notes.push("hand-axis-from-forearm");
+      }
+      dir.normalize();
+      const t = P.map((p) => p.clone().sub(pos).dot(dir));
+      const len = THREE.MathUtils.clamp(P.length ? pct(t, 0.97) : 0.1 * s16, 0.06 * s16, 0.22 * s16);
+      const d = P.map((p) => {
+        const rel = p.clone().sub(pos);
+        return rel.addScaledVector(dir, -rel.dot(dir)).length();
+      });
+      radius = THREE.MathUtils.clamp(P.length ? pct(d, 0.4) : 0.025 * s16, 0.012 * s16, 0.035 * s16);
+      c1 = toLocal(pos.clone().addScaledVector(dir, radius));
+      c2 = toLocal(pos.clone().addScaledVector(dir, Math.max(len - radius, radius * 1.2)));
+    } else if (row.kind === "foot") {
+      // A base meant to be worn with boots may have no foot vertices: a bone-proportioned default foot.
+      const FP = P.length >= 20 ? P : null;
+      if (!FP) notes.push("no-foot-verts");
+      const fwd = FP ? FP.map((p) => p.dot(F)) : [pos.dot(F) - 0.03 * height, pos.dot(F) + 0.13 * height];
+      const lat = FP ? FP.map((p) => p.dot(L)) : [pos.dot(L) - 0.03 * height, pos.dot(L) + 0.03 * height];
+      const ys = FP ? FP.map((p) => p.y) : [pos.y - 0.06 * height];
+      const sole = pct(ys, 0.02);
+      const width = pct(lat, 0.9) - pct(lat, 0.1);
+      radius = THREE.MathUtils.clamp(Math.min(width / 2, (pos.y - sole) / 2), 0.02 * s16, 0.05 * s16);
+      const latC = pct(lat, 0.5);
+      const heel = pct(fwd, 0.02) + radius;
+      const toe = Math.max(pct(fwd, 0.98) - radius, heel + radius);
+      const at = (f: number) => L.clone().multiplyScalar(latC).addScaledVector(F, f).addScaledVector(UP, sole + radius);
+      c1 = toLocal(at(heel));
+      c2 = toLocal(at(toe));
+    } else {
+      // Head (and neck): from the neck base up to the head centre, head-width radius.
+      const headPts = P.length ? P : [pos.clone().addScaledVector(UP, 0.12 * height)];
+      if (!P.length) notes.push("no-verts");
+      const lat = headPts.map((p) => p.dot(L));
+      const fwd = headPts.map((p) => p.dot(F));
+      const top = pct(headPts.map((p) => p.y), 0.99);
+      crownY = Math.max(crownY, pct(headPts.map((p) => p.y), 0.995));
+      radius = THREE.MathUtils.clamp((0.9 * (pct(lat, 0.95) - pct(lat, 0.05))) / 2, 0.05 * s16, 0.14 * s16);
+      const cxz = L.clone().multiplyScalar(pct(lat, 0.5)).addScaledVector(F, pct(fwd, 0.5));
+      const headC = cxz.clone().setY(top - radius);
+      c2 = toLocal(headC);
+      c1 = toLocal(pos.clone().addScaledVector(UP, Math.min(0.5 * radius, Math.max(0, headC.y - pos.y))));
+    }
+    const share = row.name === "spine" && !rows.some((r) => r.name === "chest") ? DE_LEVA.spine! + DE_LEVA.chest! : DE_LEVA[row.name.replace(/[LR]$/, "")]!;
+    return { name: row.name, bone: row.bone, kind: row.kind, side: row.side, fold: row.fold.filter(has), parentIndex: -1, position: pos, quaternion: quat, c1, c2, radius, massShare: share, points: P.length, notes };
+  });
+  const shareSum = bodies.reduce((sum, b) => sum + b.massShare, 0);
+  for (const b of bodies) b.massShare /= shareSum;
+  for (const b of bodies) {
+    const values = [b.radius, ...b.c1.toArray(), ...b.c2.toArray(), ...b.position.toArray(), ...b.quaternion.toArray()];
+    if (values.some((x) => !Number.isFinite(x)) || !(b.radius > 0)) {
+      throw new RagdollSpecError(`body ${b.name} has a non-finite or empty capsule (${b.notes.join(",") || "no vertices"})`);
+    }
+  }
+  const index = new Map<BodyName, number>(bodies.map((b, i) => [b.name, i]));
+  rows.forEach((row, i) => {
+    bodies[i]!.parentIndex = row.parent ? (index.get(row.parent) ?? -1) : -1;
+  });
+
+  // Joints: anchor at the child bone origin; frames from anatomical neutral directions, so T-pose and
+  // A-pose rigs get the same limits.
+  const axisOf = (b: RagdollBody) => b.c2.clone().sub(b.c1).applyQuaternion(b.quaternion).normalize();
+  const joints: RagdollJoint[] = [];
+  bodies.forEach((b, ci) => {
+    if (b.parentIndex < 0) return;
+    const p = bodies[b.parentIndex]!;
+    const row = rows[ci]!;
+    const J = row.joint!;
+    const anchor = b.position.clone();
+    const childDir = b.kind === "torso" ? nextTorsoDir(bodies, ci) : b.kind === "limb" ? limbDir(b, boneP) : b.kind === "head" ? b.c2.clone().applyQuaternion(b.quaternion).normalize() : b.kind === "hand" ? axisOf(b) : F.clone();
+    const parentDir = p.kind === "limb" ? limbDir(p, boneP) : UP.clone();
+    let qa: THREE.Quaternion;
+    let qb: THREE.Quaternion;
+    let lower = 0;
+    let upper = 0;
+    if (J.type === "sph") {
+      const side = L.clone().multiplyScalar(b.side);
+      const neutral = {
+        up: UP.clone(),
+        armNeutral: side.clone().addScaledVector(F, 0.4),
+        legNeutral: UP.clone().negate().addScaledVector(F, 0.5).addScaledVector(side, 0.15),
+        childRest: childDir.clone()
+      }[J.neutral!].normalize();
+      const hint = Math.abs(neutral.dot(F)) > 0.9 ? UP : F;
+      qa = frameQuat(neutral, hint);
+      qb = swing(neutral, childDir).multiply(qa);
+    } else {
+      // Hinge: +angle = flexion. The elbow folds the forearm forward, the knee folds the shin backward.
+      let axis = J.axis === "elbow" ? new THREE.Vector3().crossVectors(parentDir, F) : new THREE.Vector3().crossVectors(parentDir, F.clone().negate());
+      if (axis.lengthSq() < 1e-4) axis = L.clone().multiplyScalar(J.axis === "knee" ? 1 : b.side);
+      axis.normalize();
+      qa = frameQuat(axis, parentDir);
+      qb = qa.clone();
+      // The rest bend (A-pose elbows, bent knees) shifts the limits so "straight" stays the hyperextension stop.
+      const rest = Math.atan2(new THREE.Vector3().crossVectors(parentDir, childDir).dot(axis), parentDir.dot(childDir));
+      lower = -rest - 5 * DEG;
+      upper = J.flexMax! * DEG - rest;
+    }
+    const local = (body: RagdollBody, q: THREE.Quaternion) => {
+      const inv = body.quaternion.clone().invert();
+      return { position: anchor.clone().sub(body.position).applyQuaternion(inv), quaternion: inv.multiply(q).normalize() };
+    };
+    joints.push({
+      name: b.name,
+      type: J.type === "sph" ? "spherical" : "revolute",
+      group: J.group,
+      parent: b.parentIndex,
+      child: ci,
+      frameA: local(p, qa),
+      frameB: local(b, qb),
+      cone: (J.cone ?? 0) * DEG,
+      twist: (J.twist ?? 0) * DEG,
+      lower,
+      upper
+    });
+  });
+  const soleY = Math.min(
+    ...bodies.filter((b) => b.kind === "foot").map((b) => Math.min(b.c1.clone().applyQuaternion(b.quaternion).add(b.position).y, b.c2.clone().applyQuaternion(b.quaternion).add(b.position).y) - b.radius)
+  );
+  const crown = (Number.isFinite(crownY) ? crownY : boneP("head").y + 0.1 * height) - soleY;
+  return { bodies, joints, index, axes: { left: L, forward: F, up: UP.clone() }, height, crown, soleY, missing: [] };
+}
+
+function limbDir(b: RagdollBody, boneP: (name: string) => THREE.Vector3): THREE.Vector3 {
+  return boneP(LIMB_END[b.name]!).sub(b.position).normalize();
+}
+
+function nextTorsoDir(bodies: readonly RagdollBody[], i: number): THREE.Vector3 {
+  const b = bodies[i]!;
+  const next = bodies.find((o) => o.parentIndex === i && (o.kind === "torso" || o.kind === "head"));
+  return next ? next.position.clone().sub(b.position).normalize() : UP.clone();
+}
+
+/** World-space capsule end points of body i at pose (p, q) with the spec scaled by `scale`. */
+export function capsuleWorld(spec: RagdollSpec, i: number, p: THREE.Vector3, q: THREE.Quaternion, scale = 1): [THREE.Vector3, THREE.Vector3, number] {
+  const b = spec.bodies[i]!;
+  return [b.c1.clone().multiplyScalar(scale).applyQuaternion(q).add(p), b.c2.clone().multiplyScalar(scale).applyQuaternion(q).add(p), b.radius * scale];
+}
+
+/** Closest distance between segments p1-q1 and p2-q2 (Ericson 5.1.9). */
+export function segmentDistance(p1: THREE.Vector3, q1: THREE.Vector3, p2: THREE.Vector3, q2: THREE.Vector3): number {
+  const d1 = q1.clone().sub(p1);
+  const d2 = q2.clone().sub(p2);
+  const r = p1.clone().sub(p2);
+  const a = d1.dot(d1);
+  const e = d2.dot(d2);
+  const f = d2.dot(r);
+  const c = d1.dot(r);
+  const bb = d1.dot(d2);
+  const den = a * e - bb * bb;
+  let s = den > 1e-12 ? THREE.MathUtils.clamp((bb * f - c * e) / den, 0, 1) : 0;
+  let t = e > 1e-12 ? (bb * s + f) / e : 0;
+  if (t < 0) {
+    t = 0;
+    s = a > 1e-12 ? THREE.MathUtils.clamp(-c / a, 0, 1) : 0;
+  } else if (t > 1) {
+    t = 1;
+    s = a > 1e-12 ? THREE.MathUtils.clamp((bb - c) / a, 0, 1) : 0;
+  }
+  return p1.clone().addScaledVector(d1, s).distanceTo(p2.clone().addScaledVector(d2, t));
+}
+
+/** Non-jointed body pairs whose capsules overlap (with margin, root units) in the rest pose: filter them. */
+export function overlappingPairs(spec: RagdollSpec, margin = 0.01): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  const n = spec.bodies.length;
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const bi = spec.bodies[i]!;
+      const bj = spec.bodies[j]!;
+      if (bi.parentIndex === j || bj.parentIndex === i) continue;
+      const [a1, a2, ra] = capsuleWorld(spec, i, bi.position, bi.quaternion);
+      const [b1, b2, rb] = capsuleWorld(spec, j, bj.position, bj.quaternion);
+      if (segmentDistance(a1, a2, b1, b2) < ra + rb + margin) out.push([i, j]);
+    }
+  }
+  return out;
+}

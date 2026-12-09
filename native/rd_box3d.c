@@ -1,0 +1,742 @@
+// Flat C API over Box3D for articulated-ragdoll worlds (the WASM boundary of waifu-physics).
+//
+// Contract (see README.md, "WASM boundary"):
+// * Every function takes a world handle returned by rd_world_create (a pointer into WASM memory).
+// * Vectors and transforms are passed through float buffers in WASM memory. Every float read from the
+//   caller is validated here: a non-finite value returns RD_ERR_NONFINITE, and a quaternion is
+//   normalised when its norm is within 1e-2 of 1 and rejected (RD_ERR_QUAT) otherwise. The Box3D release
+//   build does not check its input (NaN hung the solver; a non-unit quaternion read out of bounds), so no
+//   caller value reaches Box3D unchecked.
+// * Bodies and joints are addressed by dense indices into per-world tables. A destroyed body keeps its
+//   slot (marked invalid); indices are never reused within a world.
+// * Batch calls (rd_track, rd_drive, rd_read, rd_set_bodies, rd_clamp_speeds) exist so that one frame
+//   crosses the boundary a constant number of times, with no per-frame allocation.
+#include "box3d/box3d.h"
+#include <emscripten/emscripten.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#define RD_MAX_BODIES 64
+#define RD_MAX_JOINTS 160
+#define RD_MAX_PINS 4
+
+#define RD_ERR_FULL -1
+#define RD_ERR_NONFINITE -2
+#define RD_ERR_QUAT -3
+#define RD_ERR_INDEX -4
+#define RD_ERR_PARAM -5
+#define RD_ERR_STATE -6
+
+#define RD_CATEGORY_STATIC 1u
+#define RD_CATEGORY_RAGDOLL 2u
+
+enum
+{
+	RD_JOINT_SPHERICAL = 1,
+	RD_JOINT_REVOLUTE = 2,
+	RD_JOINT_FILTER = 3
+};
+
+typedef struct rdWorld
+{
+	b3WorldId id;
+	int subSteps;
+	float constraintHertz;
+	float constraintDamping;
+	b3BodyId bodies[RD_MAX_BODIES];
+	unsigned char bodyValid[RD_MAX_BODIES];
+	int bodyCount;
+	b3JointId joints[RD_MAX_JOINTS];
+	unsigned char jointKind[RD_MAX_JOINTS];
+	int jointCount;
+	b3BodyId grabBody;
+	b3JointId grabJoint;
+	int hasGrab;
+	b3BodyId pinBody[RD_MAX_PINS];
+	b3JointId pinJoint[RD_MAX_PINS];
+	int pinCount;
+} rdWorld;
+
+static int allFinite( const float* v, int n )
+{
+	for ( int i = 0; i < n; ++i )
+	{
+		if ( !isfinite( v[i] ) )
+			return 0;
+	}
+	return 1;
+}
+
+static int finiteScalar( float v )
+{
+	return isfinite( v ) ? 1 : 0;
+}
+
+// Reads a quaternion (x y z w) from q: normalised into *out. Returns 0 or an error code.
+static int readQuat( const float* q, b3Quat* out )
+{
+	if ( !allFinite( q, 4 ) )
+		return RD_ERR_NONFINITE;
+	float n = sqrtf( q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] );
+	if ( !( fabsf( n - 1.0f ) < 1.0e-2f ) )
+		return RD_ERR_QUAT;
+	float inv = 1.0f / n;
+	*out = ( b3Quat ){ { q[0] * inv, q[1] * inv, q[2] * inv }, q[3] * inv };
+	return 0;
+}
+
+// Reads a frame (p xyz, q xyzw: 7 floats).
+static int readFrame( const float* f, b3Transform* out )
+{
+	if ( !allFinite( f, 3 ) )
+		return RD_ERR_NONFINITE;
+	out->p = ( b3Vec3 ){ f[0], f[1], f[2] };
+	return readQuat( f + 3, &out->q );
+}
+
+static int readVec( const float* v, b3Vec3* out )
+{
+	if ( !allFinite( v, 3 ) )
+		return RD_ERR_NONFINITE;
+	*out = ( b3Vec3 ){ v[0], v[1], v[2] };
+	return 0;
+}
+
+static int bodyOk( const rdWorld* w, int i )
+{
+	return w != NULL && i >= 0 && i < w->bodyCount && w->bodyValid[i];
+}
+
+static int jointOk( const rdWorld* w, int j, int kind )
+{
+	return w != NULL && j >= 0 && j < w->jointCount && w->jointKind[j] == kind;
+}
+
+// subSteps > 0; constraintHertz <= 0 keeps Box3D's default. Returns the handle or 0 on invalid input.
+EMSCRIPTEN_KEEPALIVE rdWorld* rd_world_create( float gx, float gy, float gz, int subSteps, float contactHertz, float maxLinearSpeed,
+											   float constraintHertz, float constraintDamping, int enableSleep )
+{
+	float values[7] = { gx, gy, gz, contactHertz, maxLinearSpeed, constraintHertz, constraintDamping };
+	if ( !allFinite( values, 7 ) || subSteps < 1 || subSteps > 64 )
+		return NULL;
+	rdWorld* w = calloc( 1, sizeof( rdWorld ) );
+	if ( w == NULL )
+		return NULL;
+	b3WorldDef def = b3DefaultWorldDef();
+	def.gravity = ( b3Vec3 ){ gx, gy, gz };
+	if ( contactHertz > 0.0f )
+		def.contactHertz = contactHertz;
+	if ( maxLinearSpeed > 0.0f )
+		def.maximumLinearSpeed = maxLinearSpeed;
+	def.enableSleep = enableSleep != 0;
+	def.workerCount = 1;
+	w->id = b3CreateWorld( &def );
+	w->subSteps = subSteps;
+	w->constraintHertz = constraintHertz;
+	w->constraintDamping = constraintDamping > 0.0f ? constraintDamping : 2.0f;
+	return w;
+}
+
+EMSCRIPTEN_KEEPALIVE void rd_world_destroy( rdWorld* w )
+{
+	if ( w == NULL )
+		return;
+	b3DestroyWorld( w->id );
+	free( w );
+}
+
+static int addBody( rdWorld* w, b3BodyId id )
+{
+	b3Body_SetUserData( id, (void*)(intptr_t)( w->bodyCount + 1 ) );
+	w->bodies[w->bodyCount] = id;
+	w->bodyValid[w->bodyCount] = 1;
+	return w->bodyCount++;
+}
+
+// Static box (floor, seats, walls). frame: 7 floats; half: 3 floats.
+EMSCRIPTEN_KEEPALIVE int rd_add_static_box( rdWorld* w, const float* frame, const float* half, float friction )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( w->bodyCount >= RD_MAX_BODIES )
+		return RD_ERR_FULL;
+	b3Transform t;
+	b3Vec3 h;
+	int err = readFrame( frame, &t );
+	if ( err == 0 )
+		err = readVec( half, &h );
+	if ( err != 0 )
+		return err;
+	if ( !finiteScalar( friction ) || !( h.x > 0.0f && h.y > 0.0f && h.z > 0.0f ) || friction < 0.0f )
+		return RD_ERR_PARAM;
+	b3BodyDef bd = b3DefaultBodyDef();
+	bd.position = t.p;
+	bd.rotation = t.q;
+	b3BodyId id = b3CreateBody( w->id, &bd );
+	b3ShapeDef sd = b3DefaultShapeDef();
+	sd.baseMaterial.friction = friction;
+	sd.filter.categoryBits = RD_CATEGORY_STATIC;
+	b3BoxHull box = b3MakeBoxHull( h.x, h.y, h.z );
+	b3CreateHullShape( id, &sd, &box.base );
+	return addBody( w, id );
+}
+
+// Capsule body, created kinematic (kinematic = 1) or dynamic. frame: 7 floats (world pose); params: 12 floats
+// c1 xyz, c2 xyz (body-local capsule centres), radius, density, friction, linearDamping, angularDamping, bullet.
+EMSCRIPTEN_KEEPALIVE int rd_add_capsule( rdWorld* w, const float* frame, const float* params, int kinematic )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( w->bodyCount >= RD_MAX_BODIES )
+		return RD_ERR_FULL;
+	b3Transform t;
+	int err = readFrame( frame, &t );
+	if ( err != 0 )
+		return err;
+	if ( !allFinite( params, 12 ) )
+		return RD_ERR_NONFINITE;
+	float radius = params[6], density = params[7], friction = params[8], linDamp = params[9], angDamp = params[10];
+	if ( !( radius > 0.0f ) || !( density > 0.0f ) || friction < 0.0f || linDamp < 0.0f || angDamp < 0.0f )
+		return RD_ERR_PARAM;
+	b3BodyDef bd = b3DefaultBodyDef();
+	bd.type = kinematic ? b3_kinematicBody : b3_dynamicBody;
+	bd.position = t.p;
+	bd.rotation = t.q;
+	bd.linearDamping = linDamp;
+	bd.angularDamping = angDamp;
+	bd.isBullet = params[11] != 0.0f;
+	b3BodyId id = b3CreateBody( w->id, &bd );
+	b3ShapeDef sd = b3DefaultShapeDef();
+	sd.density = density;
+	sd.baseMaterial.friction = friction;
+	sd.baseMaterial.rollingResistance = 0.1f;
+	sd.filter.categoryBits = RD_CATEGORY_RAGDOLL;
+	b3Capsule cap = { { params[0], params[1], params[2] }, { params[3], params[4], params[5] }, radius };
+	b3CreateCapsuleShape( id, &sd, &cap );
+	return addBody( w, id );
+}
+
+// Destroys a body (and its joints); its index is never reused.
+EMSCRIPTEN_KEEPALIVE int rd_destroy_body( rdWorld* w, int body )
+{
+	if ( !bodyOk( w, body ) )
+		return RD_ERR_INDEX;
+	b3DestroyBody( w->bodies[body] );
+	w->bodyValid[body] = 0;
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE float rd_body_mass( rdWorld* w, int body )
+{
+	return bodyOk( w, body ) ? b3Body_GetMass( w->bodies[body] ) : -1.0f;
+}
+
+static int jointBase( rdWorld* w, int a, int b, const float* frames, b3JointDef* base )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( w->jointCount >= RD_MAX_JOINTS )
+		return RD_ERR_FULL;
+	if ( !bodyOk( w, a ) || !bodyOk( w, b ) || a == b )
+		return RD_ERR_INDEX;
+	b3Transform fa, fb;
+	int err = readFrame( frames, &fa );
+	if ( err == 0 )
+		err = readFrame( frames + 7, &fb );
+	if ( err != 0 )
+		return err;
+	base->constraintHertz = w->constraintHertz > 0.0f ? w->constraintHertz : base->constraintHertz;
+	base->constraintDampingRatio = w->constraintDamping;
+	base->bodyIdA = w->bodies[a];
+	base->bodyIdB = w->bodies[b];
+	base->localFrameA = fa;
+	base->localFrameB = fb;
+	return 0;
+}
+
+static int addJoint( rdWorld* w, b3JointId id, int kind )
+{
+	w->joints[w->jointCount] = id;
+	w->jointKind[w->jointCount] = (unsigned char)kind;
+	return w->jointCount++;
+}
+
+// Spherical joint: cone about frame A z, twist about frame B z; spring (off until rd_drive) toward a target
+// rotation of frame B relative to frame A; a velocity motor with a torque cap acts as joint friction.
+// frames: 14 floats (frame A, frame B; body-local). limits: cone, twistLo, twistHi, frictionTorque.
+EMSCRIPTEN_KEEPALIVE int rd_add_spherical( rdWorld* w, int a, int b, const float* frames, const float* limits )
+{
+	b3SphericalJointDef jd = b3DefaultSphericalJointDef();
+	int err = jointBase( w, a, b, frames, &jd.base );
+	if ( err != 0 )
+		return err;
+	if ( !allFinite( limits, 4 ) )
+		return RD_ERR_NONFINITE;
+	if ( limits[0] < 0.0f || limits[1] > limits[2] || limits[3] < 0.0f )
+		return RD_ERR_PARAM;
+	jd.enableConeLimit = limits[0] > 0.0f;
+	jd.coneAngle = limits[0];
+	jd.enableTwistLimit = true;
+	jd.lowerTwistAngle = limits[1];
+	jd.upperTwistAngle = limits[2];
+	jd.enableSpring = false;
+	jd.targetRotation = b3Quat_identity;
+	jd.enableMotor = limits[3] > 0.0f;
+	jd.maxMotorTorque = limits[3];
+	return addJoint( w, b3CreateSphericalJoint( w->id, &jd ), RD_JOINT_SPHERICAL );
+}
+
+// Revolute (hinge) joint about the frame z axis. limits: lower, upper, frictionTorque.
+EMSCRIPTEN_KEEPALIVE int rd_add_revolute( rdWorld* w, int a, int b, const float* frames, const float* limits )
+{
+	b3RevoluteJointDef jd = b3DefaultRevoluteJointDef();
+	int err = jointBase( w, a, b, frames, &jd.base );
+	if ( err != 0 )
+		return err;
+	if ( !allFinite( limits, 3 ) )
+		return RD_ERR_NONFINITE;
+	if ( limits[0] > limits[1] || limits[2] < 0.0f )
+		return RD_ERR_PARAM;
+	jd.enableLimit = true;
+	jd.lowerAngle = limits[0];
+	jd.upperAngle = limits[1];
+	jd.enableSpring = false;
+	jd.maxSpringTorque = 1.0e9f;
+	jd.enableMotor = limits[2] > 0.0f;
+	jd.maxMotorTorque = limits[2];
+	return addJoint( w, b3CreateRevoluteJoint( w->id, &jd ), RD_JOINT_REVOLUTE );
+}
+
+// Disables collision between two bodies (a filter joint).
+EMSCRIPTEN_KEEPALIVE int rd_disable_collision( rdWorld* w, int a, int b )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( w->jointCount >= RD_MAX_JOINTS )
+		return RD_ERR_FULL;
+	if ( !bodyOk( w, a ) || !bodyOk( w, b ) || a == b )
+		return RD_ERR_INDEX;
+	b3FilterJointDef fd = b3DefaultFilterJointDef();
+	fd.base.bodyIdA = w->bodies[a];
+	fd.base.bodyIdB = w->bodies[b];
+	return addJoint( w, b3CreateFilterJoint( w->id, &fd ), RD_JOINT_FILTER );
+}
+
+// Joint drives for joints [first, first + count): 6 floats each. Spherical: target quaternion (x y z w),
+// hertz, damping ratio. Revolute: target angle, unused x3, hertz, damping ratio. hertz 0 disables the
+// spring. All values are validated before any joint changes.
+EMSCRIPTEN_KEEPALIVE int rd_drive( rdWorld* w, int first, int count, float* drives )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( first < 0 || count < 0 || first + count > w->jointCount )
+		return RD_ERR_INDEX;
+	for ( int i = 0; i < count; ++i )
+	{
+		float* d = drives + 6 * i;
+		int kind = w->jointKind[first + i];
+		if ( !allFinite( d, 6 ) )
+			return RD_ERR_NONFINITE;
+		if ( d[4] < 0.0f || d[5] < 0.0f )
+			return RD_ERR_PARAM;
+		if ( kind == RD_JOINT_SPHERICAL )
+		{
+			b3Quat q;
+			int err = readQuat( d, &q );
+			if ( err != 0 )
+				return err;
+			d[0] = q.v.x;
+			d[1] = q.v.y;
+			d[2] = q.v.z;
+			d[3] = q.s;
+		}
+		else if ( kind != RD_JOINT_REVOLUTE )
+		{
+			return RD_ERR_INDEX;
+		}
+	}
+	for ( int i = 0; i < count; ++i )
+	{
+		const float* d = drives + 6 * i;
+		b3JointId id = w->joints[first + i];
+		if ( w->jointKind[first + i] == RD_JOINT_SPHERICAL )
+		{
+			b3SphericalJoint_SetTargetRotation( id, ( b3Quat ){ { d[0], d[1], d[2] }, d[3] } );
+			b3SphericalJoint_EnableSpring( id, d[4] > 0.0f );
+			b3SphericalJoint_SetSpringHertz( id, d[4] );
+			b3SphericalJoint_SetSpringDampingRatio( id, d[5] );
+		}
+		else
+		{
+			b3RevoluteJoint_SetTargetAngle( id, d[0] );
+			b3RevoluteJoint_EnableSpring( id, d[4] > 0.0f );
+			b3RevoluteJoint_SetSpringHertz( id, d[4] );
+			b3RevoluteJoint_SetSpringDampingRatio( id, d[5] );
+		}
+	}
+	return 0;
+}
+
+// Joint friction (the velocity motor's torque cap) for one spherical or revolute joint.
+EMSCRIPTEN_KEEPALIVE int rd_joint_friction( rdWorld* w, int joint, float torque )
+{
+	if ( !finiteScalar( torque ) )
+		return RD_ERR_NONFINITE;
+	if ( torque < 0.0f )
+		return RD_ERR_PARAM;
+	if ( jointOk( w, joint, RD_JOINT_SPHERICAL ) )
+	{
+		b3SphericalJoint_EnableMotor( w->joints[joint], torque > 0.0f );
+		b3SphericalJoint_SetMaxMotorTorque( w->joints[joint], torque );
+		return 0;
+	}
+	if ( jointOk( w, joint, RD_JOINT_REVOLUTE ) )
+	{
+		b3RevoluteJoint_EnableMotor( w->joints[joint], torque > 0.0f );
+		b3RevoluteJoint_SetMaxMotorTorque( w->joints[joint], torque );
+		return 0;
+	}
+	return RD_ERR_INDEX;
+}
+
+// Body type for bodies [first, first + count): kinematic != 0 or dynamic.
+EMSCRIPTEN_KEEPALIVE int rd_set_kinematic( rdWorld* w, int first, int count, int kinematic )
+{
+	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+		return RD_ERR_INDEX;
+	for ( int i = first; i < first + count; ++i )
+	{
+		if ( !w->bodyValid[i] )
+			return RD_ERR_INDEX;
+	}
+	for ( int i = first; i < first + count; ++i )
+		b3Body_SetType( w->bodies[i], kinematic ? b3_kinematicBody : b3_dynamicBody );
+	return 0;
+}
+
+// Teleports bodies [first, first + count): 13 floats each (p, q xyzw, linear v, angular w). Validated first.
+EMSCRIPTEN_KEEPALIVE int rd_set_bodies( rdWorld* w, int first, int count, const float* states )
+{
+	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+		return RD_ERR_INDEX;
+	for ( int i = 0; i < count; ++i )
+	{
+		const float* s = states + 13 * i;
+		b3Transform t;
+		int err = readFrame( s, &t );
+		if ( err != 0 )
+			return err;
+		if ( !allFinite( s + 7, 6 ) )
+			return RD_ERR_NONFINITE;
+		if ( !w->bodyValid[first + i] )
+			return RD_ERR_INDEX;
+	}
+	for ( int i = 0; i < count; ++i )
+	{
+		const float* s = states + 13 * i;
+		b3Transform t;
+		readFrame( s, &t );
+		b3BodyId id = w->bodies[first + i];
+		b3Body_SetTransform( id, t.p, t.q );
+		b3Body_SetLinearVelocity( id, ( b3Vec3 ){ s[7], s[8], s[9] } );
+		b3Body_SetAngularVelocity( id, ( b3Vec3 ){ s[10], s[11], s[12] } );
+	}
+	return 0;
+}
+
+// Kinematic tracking: moves bodies [first, first + count) toward target frames (7 floats each) over timeStep,
+// giving them the matching velocities. Validated first.
+EMSCRIPTEN_KEEPALIVE int rd_track( rdWorld* w, int first, int count, const float* frames, float timeStep )
+{
+	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+		return RD_ERR_INDEX;
+	if ( !( timeStep > 0.0f ) || !finiteScalar( timeStep ) )
+		return RD_ERR_PARAM;
+	for ( int i = 0; i < count; ++i )
+	{
+		b3Transform t;
+		int err = readFrame( frames + 7 * i, &t );
+		if ( err != 0 )
+			return err;
+		if ( !w->bodyValid[first + i] )
+			return RD_ERR_INDEX;
+	}
+	for ( int i = 0; i < count; ++i )
+	{
+		b3Transform t;
+		readFrame( frames + 7 * i, &t );
+		b3WorldTransform target = { t.p, t.q };
+		b3Body_SetTargetTransform( w->bodies[first + i], target, timeStep, true );
+	}
+	return 0;
+}
+
+// Reads bodies [first, first + count) into out: 13 floats each (p, q xyzw, v, w).
+EMSCRIPTEN_KEEPALIVE int rd_read( rdWorld* w, int first, int count, float* out )
+{
+	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+		return RD_ERR_INDEX;
+	for ( int i = 0; i < count; ++i )
+	{
+		float* o = out + 13 * i;
+		if ( !w->bodyValid[first + i] )
+			return RD_ERR_INDEX;
+		b3BodyId id = w->bodies[first + i];
+		b3WorldTransform t = b3Body_GetTransform( id );
+		b3Vec3 v = b3Body_GetLinearVelocity( id );
+		b3Vec3 a = b3Body_GetAngularVelocity( id );
+		o[0] = t.p.x;
+		o[1] = t.p.y;
+		o[2] = t.p.z;
+		o[3] = t.q.v.x;
+		o[4] = t.q.v.y;
+		o[5] = t.q.v.z;
+		o[6] = t.q.s;
+		o[7] = v.x;
+		o[8] = v.y;
+		o[9] = v.z;
+		o[10] = a.x;
+		o[11] = a.y;
+		o[12] = a.z;
+	}
+	return 0;
+}
+
+// Per-body speed clamp after a step (the single-frame distal spin guard): limits holds 2 floats per body
+// (max linear m/s, max angular rad/s; <= 0 means no limit). Returns the number of bodies clamped.
+EMSCRIPTEN_KEEPALIVE int rd_clamp_speeds( rdWorld* w, int first, int count, const float* limits )
+{
+	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+		return RD_ERR_INDEX;
+	if ( !allFinite( limits, 2 * count ) )
+		return RD_ERR_NONFINITE;
+	int clamped = 0;
+	for ( int i = 0; i < count; ++i )
+	{
+		if ( !w->bodyValid[first + i] )
+			continue;
+		b3BodyId id = w->bodies[first + i];
+		float maxLin = limits[2 * i], maxAng = limits[2 * i + 1];
+		if ( maxLin > 0.0f )
+		{
+			b3Vec3 v = b3Body_GetLinearVelocity( id );
+			float s = sqrtf( v.x * v.x + v.y * v.y + v.z * v.z );
+			if ( s > maxLin )
+			{
+				float k = maxLin / s;
+				b3Body_SetLinearVelocity( id, ( b3Vec3 ){ v.x * k, v.y * k, v.z * k } );
+				clamped++;
+			}
+		}
+		if ( maxAng > 0.0f )
+		{
+			b3Vec3 a = b3Body_GetAngularVelocity( id );
+			float s = sqrtf( a.x * a.x + a.y * a.y + a.z * a.z );
+			if ( s > maxAng )
+			{
+				float k = maxAng / s;
+				b3Body_SetAngularVelocity( id, ( b3Vec3 ){ a.x * k, a.y * k, a.z * k } );
+				clamped++;
+			}
+		}
+	}
+	return clamped;
+}
+
+EMSCRIPTEN_KEEPALIVE int rd_step( rdWorld* w, float timeStep )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( !( timeStep > 0.0f ) || !finiteScalar( timeStep ) )
+		return RD_ERR_PARAM;
+	b3World_Step( w->id, timeStep, w->subSteps );
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE float rd_profile_step_ms( rdWorld* w )
+{
+	return w == NULL ? -1.0f : b3World_GetProfile( w->id ).step;
+}
+
+EMSCRIPTEN_KEEPALIVE int rd_awake_body_count( rdWorld* w )
+{
+	return w == NULL ? RD_ERR_STATE : b3World_GetAwakeBodyCount( w->id );
+}
+
+// Grab ("hand of god"): a kinematic body at target + a motor joint (linear spring, force cap, angular
+// friction) to a body-local point. params: local xyz, target xyz, hertz, damping, maxForce, maxTorque.
+EMSCRIPTEN_KEEPALIVE int rd_grab( rdWorld* w, int body, const float* params )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( w->hasGrab )
+		return RD_ERR_STATE;
+	if ( !bodyOk( w, body ) )
+		return RD_ERR_INDEX;
+	if ( !allFinite( params, 10 ) )
+		return RD_ERR_NONFINITE;
+	if ( params[6] < 0.0f || params[7] < 0.0f || params[8] < 0.0f || params[9] < 0.0f )
+		return RD_ERR_PARAM;
+	b3BodyDef bd = b3DefaultBodyDef();
+	bd.type = b3_kinematicBody;
+	bd.position = ( b3Vec3 ){ params[3], params[4], params[5] };
+	bd.enableSleep = false;
+	w->grabBody = b3CreateBody( w->id, &bd );
+	b3MotorJointDef jd = b3DefaultMotorJointDef();
+	jd.base.bodyIdA = w->grabBody;
+	jd.base.bodyIdB = w->bodies[body];
+	jd.base.localFrameB.p = ( b3Vec3 ){ params[0], params[1], params[2] };
+	jd.linearHertz = params[6];
+	jd.linearDampingRatio = params[7];
+	jd.maxSpringForce = params[8];
+	jd.maxVelocityTorque = params[9];
+	w->grabJoint = b3CreateMotorJoint( w->id, &jd );
+	b3Body_SetAwake( w->bodies[body], true );
+	w->hasGrab = 1;
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int rd_grab_move( rdWorld* w, float x, float y, float z, float timeStep )
+{
+	if ( w == NULL || !w->hasGrab )
+		return RD_ERR_STATE;
+	float v[4] = { x, y, z, timeStep };
+	if ( !allFinite( v, 4 ) )
+		return RD_ERR_NONFINITE;
+	if ( !( timeStep > 0.0f ) )
+		return RD_ERR_PARAM;
+	b3WorldTransform t = { { x, y, z }, b3Quat_identity };
+	b3Body_SetTargetTransform( w->grabBody, t, timeStep, true );
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int rd_grab_tune( rdWorld* w, float hertz, float damping, float maxForce )
+{
+	if ( w == NULL || !w->hasGrab )
+		return RD_ERR_STATE;
+	float v[3] = { hertz, damping, maxForce };
+	if ( !allFinite( v, 3 ) )
+		return RD_ERR_NONFINITE;
+	if ( hertz < 0.0f || damping < 0.0f || maxForce < 0.0f )
+		return RD_ERR_PARAM;
+	b3MotorJoint_SetLinearHertz( w->grabJoint, hertz );
+	b3MotorJoint_SetLinearDampingRatio( w->grabJoint, damping );
+	b3MotorJoint_SetMaxSpringForce( w->grabJoint, maxForce );
+	return 0;
+}
+
+// Magnitude of the grab joint's constraint force (N); 0 without a grab.
+EMSCRIPTEN_KEEPALIVE float rd_grab_force( rdWorld* w )
+{
+	if ( w == NULL || !w->hasGrab )
+		return 0.0f;
+	b3Vec3 f = b3Joint_GetConstraintForce( w->grabJoint );
+	return sqrtf( f.x * f.x + f.y * f.y + f.z * f.z );
+}
+
+EMSCRIPTEN_KEEPALIVE void rd_release( rdWorld* w )
+{
+	if ( w == NULL || !w->hasGrab )
+		return;
+	b3DestroyJoint( w->grabJoint, true );
+	b3DestroyBody( w->grabBody );
+	w->hasGrab = 0;
+}
+
+// Support pin: a kinematic anchor + motor joint (linear and angular springs with caps) to a body.
+// frame: 7 floats; params: linHertz, angHertz, damping, maxForce, maxTorque. Returns the pin slot.
+EMSCRIPTEN_KEEPALIVE int rd_pin( rdWorld* w, int body, const float* frame, const float* params )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( w->pinCount >= RD_MAX_PINS )
+		return RD_ERR_FULL;
+	if ( !bodyOk( w, body ) )
+		return RD_ERR_INDEX;
+	b3Transform t;
+	int err = readFrame( frame, &t );
+	if ( err != 0 )
+		return err;
+	if ( !allFinite( params, 5 ) )
+		return RD_ERR_NONFINITE;
+	for ( int i = 0; i < 5; ++i )
+	{
+		if ( params[i] < 0.0f )
+			return RD_ERR_PARAM;
+	}
+	b3BodyDef bd = b3DefaultBodyDef();
+	bd.type = b3_kinematicBody;
+	bd.position = t.p;
+	bd.rotation = t.q;
+	bd.enableSleep = false;
+	int slot = w->pinCount;
+	w->pinBody[slot] = b3CreateBody( w->id, &bd );
+	b3MotorJointDef jd = b3DefaultMotorJointDef();
+	jd.base.bodyIdA = w->pinBody[slot];
+	jd.base.bodyIdB = w->bodies[body];
+	jd.linearHertz = params[0];
+	jd.angularHertz = params[1];
+	jd.linearDampingRatio = params[2];
+	jd.angularDampingRatio = params[2];
+	jd.maxSpringForce = params[3];
+	jd.maxSpringTorque = params[4];
+	w->pinJoint[slot] = b3CreateMotorJoint( w->id, &jd );
+	w->pinCount++;
+	return slot;
+}
+
+// Moves a pin anchor (frame: 7 floats) over timeStep and sets its caps (0 disables the pin's springs).
+EMSCRIPTEN_KEEPALIVE int rd_pin_update( rdWorld* w, int pin, const float* frame, float timeStep, float maxForce, float maxTorque )
+{
+	if ( w == NULL || pin < 0 || pin >= w->pinCount )
+		return RD_ERR_INDEX;
+	b3Transform t;
+	int err = readFrame( frame, &t );
+	if ( err != 0 )
+		return err;
+	float v[3] = { timeStep, maxForce, maxTorque };
+	if ( !allFinite( v, 3 ) )
+		return RD_ERR_NONFINITE;
+	if ( !( timeStep > 0.0f ) || maxForce < 0.0f || maxTorque < 0.0f )
+		return RD_ERR_PARAM;
+	b3WorldTransform target = { t.p, t.q };
+	b3Body_SetTargetTransform( w->pinBody[pin], target, timeStep, maxForce > 0.0f || maxTorque > 0.0f );
+	b3MotorJoint_SetMaxSpringForce( w->pinJoint[pin], maxForce );
+	b3MotorJoint_SetMaxSpringTorque( w->pinJoint[pin], maxTorque );
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE float rd_pin_force( rdWorld* w, int pin )
+{
+	if ( w == NULL || pin < 0 || pin >= w->pinCount )
+		return -1.0f;
+	b3Vec3 f = b3Joint_GetConstraintForce( w->pinJoint[pin] );
+	return sqrtf( f.x * f.x + f.y * f.y + f.z * f.z );
+}
+
+// Closest ray hit against ragdoll bodies. ray: origin xyz, translation xyz. out: point(3), normal(3), fraction.
+// Returns the body index, -1 without a hit, or an error code below -1.
+EMSCRIPTEN_KEEPALIVE int rd_raycast( rdWorld* w, const float* ray, float* out )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( !allFinite( ray, 6 ) )
+		return RD_ERR_NONFINITE;
+	b3QueryFilter filter = b3DefaultQueryFilter();
+	filter.maskBits = RD_CATEGORY_RAGDOLL;
+	b3RayResult r = b3World_CastRayClosest( w->id, ( b3Vec3 ){ ray[0], ray[1], ray[2] }, ( b3Vec3 ){ ray[3], ray[4], ray[5] }, filter );
+	if ( !r.hit )
+		return -1;
+	intptr_t tag = (intptr_t)b3Body_GetUserData( b3Shape_GetBody( r.shapeId ) );
+	if ( tag <= 0 || tag > w->bodyCount )
+		return -1;
+	out[0] = r.point.x;
+	out[1] = r.point.y;
+	out[2] = r.point.z;
+	out[3] = r.normal.x;
+	out[4] = r.normal.y;
+	out[5] = r.normal.z;
+	out[6] = r.fraction;
+	return (int)tag - 1;
+}

@@ -1,0 +1,89 @@
+# waifu-physics
+
+Articulated ragdolls for humanoid three.js avatars (VRM humanoid bone names), on
+[Box3D](https://github.com/erincatto/box3d) compiled to WebAssembly.
+
+- **Engine binding** (`loadPhysicsEngine`, `PhysicsWorld`): a flat C shim (`native/rd_box3d.c`) over Box3D,
+  compiled single-threaded (no SharedArrayBuffer or cross-origin isolation needed). SIMD and scalar builds.
+- **Ragdoll generator** (`buildRagdollSpec`): capsules from the skinned rest-pose vertices of each body
+  segment, joints with anatomical limits whose frames come from neutral directions (T-pose and A-pose rigs
+  get the same limits), and segment mass shares (de Leva 1996, female fractions). 16 bodies (15 without a
+  chest bone): hips, spine, chest, head, and per side upper arm, forearm, hand, thigh, shin and foot.
+- **Runtime** (`Ragdoll`): bodies, joints, load-aware joint drives toward a target pose, a grab ("hand of
+  god") and a pelvis support pin, per-body speed limits, health checks.
+- **Pose binding** (`PoseBinding`): body frames from the animated skeleton, and the physics pose written back
+  onto the bones (blended by a weight), in O(mapped bones).
+
+The interaction policy (when she is nudged or picked up, muscle tone, recovery, input) belongs to the
+application.
+
+## Usage
+
+```ts
+import { loadPhysicsEngine, buildRagdollSpec, PoseBinding, Ragdoll, FRAME_FLOATS } from "waifu-physics";
+
+const engine = await loadPhysicsEngine({
+  simd: () => fetch(simdWasmUrl),     // wasm/box3d.simd.wasm, served by your bundler
+  scalar: () => fetch(scalarWasmUrl)  // wasm/box3d.scalar.wasm (runtimes without wasm SIMD)
+});
+// In the rest pose: raw skinning bones + the body's skinned meshes, the avatar root.
+const spec = buildRagdollSpec(rawBones, bodyMeshes, avatarRoot);
+const binding = new PoseBinding(spec, animatedBones, avatarRoot);
+
+const world = engine.createWorld({ subSteps: 16, constraintHertz: 240, maxLinearSpeed: 40 });
+world.addStaticBox([0, -0.5, 0, 0, 0, 0, 1], [20, 0.5, 20], 0.8); // floor
+const frames = new Float32Array(spec.bodies.length * FRAME_FLOATS);
+binding.readFrames(frames);
+const ragdoll = new Ragdoll(world, spec, { scale: avatarRoot.scale.x, massKg: 55, frames });
+// Each fixed step: ragdoll.drive(targetFrames, hertzPerJoint, dampingPerJoint); world.step(1 / 60);
+// ragdoll.read(); then binding.write(ragdoll.state, weight, scale).
+```
+
+The spec is in the avatar root's local units, so it does not change when the root moves, turns about the
+vertical or scales; pass the root's world scale to `Ragdoll`.
+
+## Engine notes
+
+- Box3D springs (joint drives, the motor-joint grab, the support pin) are soft constraints normalised to the
+  two bodies they join, not to the articulated load behind them. `Ragdoll` multiplies drive hertz by
+  sqrt(I_subtree / I_child) about each joint anchor (capped at 8), grab and support hertz by
+  sqrt(M / m_body), and sets joint friction to 5% of the subtree's gravity moment.
+- Joint constraints are soft as well: use 16 substeps and constraint hertz = 0.25 x substep rate (240 Hz at
+  60 Hz x 16) for millimetre joint stretch under a whole-body hang.
+- The spherical joint has a circular cone and a twist range only. `Ragdoll.drive` takes an optional soft
+  anatomical hip range (`DEFAULT_HIP_RANGE`) that stiffens a hip whose swing leaves an elliptical range.
+
+## WASM boundary
+
+Box3D's release build does not check its input: a NaN hangs the solver and a non-unit quaternion reads out of
+bounds. The shim therefore validates every value it receives: non-finite numbers, quaternions further than
+1e-2 from unit length (nearer ones are normalised), non-positive sizes and invalid indices are rejected
+before anything changes, and the binding throws `PhysicsInputError`. Batch calls (`track`, `drive`, `read`,
+`setBodies`, `clampSpeeds`) cross the boundary once per frame through a scratch region allocated once.
+
+`buildRagdollSpec` throws `RagdollSpecError` for rigs missing a required bone or producing a non-finite or
+empty body, so such a spec never reaches the engine.
+
+## Building
+
+The committed modules are `wasm/box3d.simd.wasm`, `wasm/box3d.scalar.wasm` and their shared loader
+`wasm/box3d.mjs`, with `wasm/SHA256SUMS`. To rebuild them, install emsdk 7.0.4 and run:
+
+```sh
+git submodule update --init
+EMSDK=/path/to/emsdk npm run build:wasm   # rewrites wasm/ and SHA256SUMS; output is deterministic
+npm run build                             # TypeScript -> dist/
+npm test                                  # checksums + unit and simulation tests (Node 22+)
+```
+
+`DEBUG=1 npm run build:wasm` also writes an assertion build (`wasm/box3d.debug.mjs`, not committed), which is
+how invalid input is diagnosed. Build flags: `-O3 -ffp-contract=off` (upstream's determinism flag),
+`-msimd128` for the SIMD module, `-DBOX3D_DISABLE_SIMD` for the scalar one. Reruns are bit-identical, and the
+SIMD and scalar modules produce identical simulations (tested).
+
+Box3D is pinned as a git submodule (`third_party/box3d`). After an upgrade, rebuild and rerun the tests and
+the application's scenario suite; the upstream API is still 0.x.
+
+## Licence
+
+MIT (`LICENSE`). Box3D is MIT, Copyright (c) 2026 Erin Catto (`THIRD_PARTY_NOTICES.md`).
