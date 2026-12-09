@@ -12,7 +12,7 @@
  */
 import * as THREE from "three";
 import { BODY_STATE_FLOATS, DRIVE_FLOATS, FRAME_FLOATS, type PhysicsWorld } from "./engine.js";
-import { overlappingPairs, type BodyName, type JointGroup, type RagdollSpec } from "./humanoid-ragdoll.js";
+import { overlappingPairs, segmentDistance, type BodyName, type JointGroup, type RagdollSpec } from "./humanoid-ragdoll.js";
 
 export const GRAVITY = 9.81;
 export const LOAD_FACTOR_CAP = 8;
@@ -156,7 +156,10 @@ export class Ragdoll {
     this.jointFirst = jointFirst;
     this.jointCount = spec.joints.length;
     this.filteredPairs = overlappingPairs(spec);
-    for (const [a, b] of this.filteredPairs) world.disableCollision(first + a, first + b);
+    for (const [a, b] of this.filteredPairs) {
+      world.disableCollision(first + a, first + b);
+      this.filtered.add(Math.min(a, b) * 64 + Math.max(a, b));
+    }
     this.state = new Float32Array(n * BODY_STATE_FLOATS);
     this.drives = new Float32Array(spec.joints.length * DRIVE_FLOATS);
     this.speedLimits = new Float32Array(2 * n);
@@ -388,6 +391,41 @@ export class Ragdoll {
     }
     return this.world.clampSpeeds(this.first, this.n, this.speedLimits);
   }
+
+  /**
+   * Disables collision between non-jointed body pairs whose capsules overlap in the current pose (a
+   * hand resting on the lap, a hand on the hip): the rest-pose filter cannot know animated contacts,
+   * and two overlapping dynamic bodies are pushed apart violently. Returns the number of new filters.
+   */
+  filterCurrentOverlaps(margin = 0.005): number {
+    const n = this.n;
+    const ends: Array<[THREE.Vector3, THREE.Vector3, number]> = [];
+    const p = new THREE.Vector3();
+    const q = new THREE.Quaternion();
+    for (let i = 0; i < n; i++) {
+      this.bodyPose(i, p, q);
+      const b = this.spec.bodies[i]!;
+      ends.push([b.c1.clone().multiplyScalar(this.scale).applyQuaternion(q).add(p), b.c2.clone().multiplyScalar(this.scale).applyQuaternion(q).add(p), b.radius * this.scale]);
+    }
+    let added = 0;
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const key = i * 64 + j;
+        if (this.filtered.has(key)) continue;
+        const bi = this.spec.bodies[i]!;
+        const bj = this.spec.bodies[j]!;
+        if (bi.parentIndex === j || bj.parentIndex === i) continue;
+        const [a1, a2, ra] = ends[i]!;
+        const [b1, b2, rb] = ends[j]!;
+        if (segmentDistance(a1, a2, b1, b2) >= ra + rb + margin * this.scale) continue;
+        this.world.disableCollision(this.first + i, this.first + j);
+        this.filtered.add(key);
+        added++;
+      }
+    }
+    return added;
+  }
+  private readonly filtered = new Set<number>();
 
   /** Joint anchor separation (m) per joint, from the current state. */
   separations(out: Float32Array = new Float32Array(this.spec.joints.length)): Float32Array {

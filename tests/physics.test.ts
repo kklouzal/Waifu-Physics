@@ -222,6 +222,24 @@ test("kinematic and dynamic ragdolls report the requested mass; dynamic bodies g
   w.dispose();
 });
 
+test("current-pose overlaps (a hand on the thigh) are filtered once; rest-pose filters are known", async () => {
+  const e = await engine();
+  const { spec } = rig();
+  const w = e.createWorld();
+  const frames = restFrames(spec);
+  const rd = new Ragdoll(w, spec, { scale: 1, massKg: 55, frames });
+  assert.equal(rd.filterCurrentOverlaps(), 0);
+  const hand = spec.index.get("handR")!;
+  const thigh = spec.index.get("upperLegR")!;
+  const states = new Float32Array(rd.state);
+  // Put the hand on the thigh.
+  for (let k = 0; k < 3; k++) states[hand * 13 + k] = states[thigh * 13 + k]!;
+  rd.teleport(states);
+  assert.ok(rd.filterCurrentOverlaps() >= 1);
+  assert.equal(rd.filterCurrentOverlaps(), 0);
+  w.dispose();
+});
+
 test("raycast picks the capsule it passes through", async () => {
   const e = await engine();
   const { spec } = rig();
