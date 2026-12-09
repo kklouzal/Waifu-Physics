@@ -505,3 +505,23 @@ export function overlappingPairs(spec: RagdollSpec, margin = 0.01): Array<[numbe
   }
   return out;
 }
+
+/**
+ * A copy of the spec whose foot capsules rest with their lowest point `ankleToSole` (root units) below
+ * the ankle (the foot bone), measured vertically in the rest pose. The generator fits the feet to the
+ * bare body's rest-pose vertices; shoes and foot shape keys (applied by the application) can put the
+ * shown sole elsewhere, and the feet must touch the floor where the shown soles do.
+ */
+export function withFootSole(spec: RagdollSpec, ankleToSole: number): RagdollSpec {
+  if (!(ankleToSole > 0) || !Number.isFinite(ankleToSole)) throw new RagdollSpecError(`invalid ankle-to-sole height ${ankleToSole}`);
+  const bodies = spec.bodies.map((b) => {
+    if (b.kind !== "foot") return b;
+    const y1 = b.c1.clone().applyQuaternion(b.quaternion).y;
+    const y2 = b.c2.clone().applyQuaternion(b.quaternion).y;
+    const bottom = Math.min(y1, y2) - b.radius;
+    const shift = new THREE.Vector3(0, -ankleToSole - bottom, 0).applyQuaternion(b.quaternion.clone().invert());
+    return { ...b, c1: b.c1.clone().add(shift), c2: b.c2.clone().add(shift), notes: [...b.notes] };
+  });
+  const soleY = Math.min(...bodies.filter((b) => b.kind === "foot").map((b) => b.position.y - ankleToSole));
+  return { ...spec, bodies, soleY, crown: spec.crown + spec.soleY - soleY };
+}

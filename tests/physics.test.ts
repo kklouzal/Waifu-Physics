@@ -12,6 +12,7 @@ import {
   PoseBinding,
   Ragdoll,
   RagdollSpecError,
+  withFootSole,
   type PhysicsEngine
 } from "../src/index.js";
 import { syntheticHumanoid, type SyntheticOptions } from "./synthetic-humanoid.js";
@@ -123,6 +124,18 @@ test("spec: frames orthonormal, hinge limits include straight, shares sum to 1, 
   assert.ok(coneAxis(t, "upperArmL").angleTo(coneAxis(a, "upperArmL")) < 1e-3);
 });
 
+test("withFootSole puts the foot capsules' lowest point the given height below the ankle", () => {
+  const { spec } = rig();
+  const adjusted = withFootSole(spec, 0.09);
+  for (const name of ["footL", "footR"] as const) {
+    const b = adjusted.bodies[adjusted.index.get(name)!]!;
+    const low = Math.min(b.c1.clone().applyQuaternion(b.quaternion).y, b.c2.clone().applyQuaternion(b.quaternion).y) - b.radius;
+    assert.ok(Math.abs(low + 0.09) < 1e-6);
+  }
+  assert.ok(Math.abs(adjusted.soleY - (spec.bodies[spec.index.get("footL")!]!.position.y - 0.09)) < 1e-6);
+  assert.equal(adjusted.bodies[0], spec.bodies[0]);
+});
+
 test("spec is in root units: the same at any root scale and heading", () => {
   const one = rig();
   const two = syntheticHumanoid();
@@ -195,6 +208,18 @@ test("simulation is bit-identical on rerun, and the SIMD and scalar builds agree
   const c = simulate(await engine("scalar"), spec, 120, "footL");
   assert.equal(a.hash, b.hash);
   assert.equal(a.hash, c.hash);
+});
+
+test("kinematic and dynamic ragdolls report the requested mass; dynamic bodies get it from the engine", async () => {
+  const e = await engine();
+  const { spec } = rig();
+  const w = e.createWorld();
+  const rd = new Ragdoll(w, spec, { scale: 1, massKg: 61, frames: restFrames(spec), kinematic: true });
+  assert.ok(Math.abs(rd.mass - 61) < 1e-3);
+  rd.setKinematic(false);
+  const engineMass = spec.bodies.reduce((sum, _, i) => sum + w.mass(rd.first + i), 0);
+  assert.ok(Math.abs(engineMass - 61) < 0.05, `engine mass ${engineMass}`);
+  w.dispose();
 });
 
 test("raycast picks the capsule it passes through", async () => {

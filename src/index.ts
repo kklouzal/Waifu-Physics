@@ -20,6 +20,7 @@ export {
   overlappingPairs,
   RagdollSpecError,
   segmentDistance,
+  withFootSole,
   type BodyKind,
   type BodyName,
   type BuildRagdollSpecOptions,

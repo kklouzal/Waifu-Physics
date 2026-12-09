@@ -114,7 +114,8 @@ export class Ragdoll {
     });
     this.first = first;
     this.kinematic = new Uint8Array(n).fill(options.kinematic === false ? 0 : 1);
-    this.masses = Float32Array.from(spec.bodies, (_, i) => world.mass(first + i));
+    // From the shares (the engine reports 0 for kinematic bodies); the densities above give the same.
+    this.masses = Float32Array.from(spec.bodies, (b) => b.massShare * massKg);
     this.mass = this.masses.reduce((a, b) => a + b, 0);
 
     // Load factors and friction from the rest pose (root units; the factors are scale-free).
@@ -340,7 +341,15 @@ export class Ragdoll {
     if (this.grabRamp.t >= this.grabRamp.duration) this.world.grabTune(this.grabRamp.hertz, o.damping, this.grabRamp.maxForce);
   }
 
-  grabForce(): number {
+  /** Scales the grip's force cap by k (0..1) of its full strength: a gradual release. */
+  grabFade(k: number): void {
+    const ramp = this.grabRamp;
+    if (this.grabbed < 0 || !ramp) return;
+    ramp.t = ramp.duration;
+    this.world.grabTune(ramp.hertz, ramp.damping, ramp.maxForce * Math.min(1, Math.max(0, k)));
+  }
+
+    grabForce(): number {
     return this.grabbed >= 0 ? this.world.grabForce() : 0;
   }
 

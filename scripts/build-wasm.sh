@@ -22,7 +22,7 @@ _rd_read,_rd_clamp_speeds,_rd_step,_rd_profile_step_ms,_rd_awake_body_count,_rd_
 _rd_release,_rd_pin,_rd_pin_update,_rd_pin_force,_rd_raycast"
 # -ffp-contract=off: upstream's determinism flag. gnu17: Box3D uses nanosleep (CMake's default C extensions).
 COMMON=(-O3 -std=gnu17 -ffp-contract=off -DNDEBUG -I"$B3/include" -I"$B3/src" -ffile-prefix-map="$ROOT"=.
-  -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,node -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=16MB
+  -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=16MB
   -sEXPORTED_FUNCTIONS="$EXPORTS" -sEXPORTED_RUNTIME_METHODS=HEAPF32 -sFILESYSTEM=0 -sASSERTIONS=0)
 # One loader (box3d.mjs) serves both modules: they share imports and exports, and the loader is given the
 # chosen module's bytes (instantiateWasm), so its default file name is never used. Checked below.
