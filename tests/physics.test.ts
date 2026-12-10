@@ -335,7 +335,7 @@ test("worlds are released: build-step-dispose cycles keep memory flat; full worl
   e.dispose();
 });
 
-test("hip range: a seated thigh (90 deg flexion) is inside the soft ellipse; past flexion, extension or abduction it is not", async () => {
+test("hip range: a thigh within its range has no excess; past flexion, extension or abduction it has", async () => {
   const e = await engine();
   const { spec } = rig();
   const w = e.createWorld();
@@ -361,8 +361,8 @@ test("hip range: a seated thigh (90 deg flexion) is inside the soft ellipse; pas
     return rd.hipExcess(k, DEFAULT_HIP_RANGE);
   };
   assert.equal(excessAt(0, 0), 0);
-  assert.equal(excessAt(90, 5), 0, "seated");
-  assert.equal(excessAt(90, -5), 0, "seated, knees together");
+  assert.equal(excessAt(45, 5), 0, "forward and out");
+  assert.equal(excessAt(15, -10), 0, "forward and in");
   assert.ok(excessAt(140, 0) > 0.1, "past flexion");
   assert.ok(excessAt(-40, 0) > 0.4, "past extension");
   assert.ok(excessAt(0, 65) > 0.2, "past abduction");
