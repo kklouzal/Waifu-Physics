@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import * as THREE from "three";
-import { CHAIN_MASS_RATIO, ChainRig, ChainSet, loadPhysicsEngine, PhysicsInputError, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld } from "../src/index.js";
+import { CHAIN_MASS_RATIO, ChainRig, ChainSet, loadPhysicsEngine, worldProfile, PhysicsInputError, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld } from "../src/index.js";
 
 const wasm = (name: string) => readFile(new URL(`../wasm/${name}`, import.meta.url));
 let enginePromise: Promise<PhysicsEngine> | null = null;
@@ -313,4 +313,17 @@ test("a chain linked through static basis nodes (not bones) moves like the same 
   const apart = tips[0]!.reduce((m, p, i) => Math.max(m, p.distanceTo(tips[1]![i]!)), 0);
   assert.ok(moved > 0.02, `the chain swings (${moved} m)`);
   assert.ok(apart < 0.002, `basis-linked and direct chains apart by ${apart} m`);
+});
+
+test("world profile: Box3D's breakdown of the last step, finite and non-negative", async () => {
+  const e = await engine();
+  const w = world(e, 8);
+  const c = chain(3, 0.05, [0, -1, 0]);
+  const rig = rigFor(w, c);
+  step(rig, w, c.root);
+  const p = worldProfile(w);
+  for (const v of Object.values(p)) assert.ok(Number.isFinite(v) && v >= 0);
+  assert.ok(p.step >= p.solve);
+  rig.dispose();
+  w.dispose();
 });
