@@ -113,7 +113,8 @@ static int jointOk( const rdWorld* w, int j, int kind )
 	return w != NULL && j >= 0 && j < w->jointCount && w->jointKind[j] == kind;
 }
 
-// subSteps > 0; constraintHertz <= 0 keeps Box3D's default. Returns the handle or 0 on invalid input.
+// subSteps 1..64; constraintHertz <= 0 keeps Box3D's default. Returns the handle, or 0 on invalid input or when
+// Box3D has no free world slot.
 EMSCRIPTEN_KEEPALIVE rdWorld* rd_world_create( float gx, float gy, float gz, int subSteps, float contactHertz, float maxLinearSpeed,
 											   float constraintHertz, float constraintDamping, int enableSleep )
 {
@@ -132,6 +133,12 @@ EMSCRIPTEN_KEEPALIVE rdWorld* rd_world_create( float gx, float gy, float gz, int
 	def.enableSleep = enableSleep != 0;
 	def.workerCount = 1;
 	w->id = b3CreateWorld( &def );
+	if ( B3_IS_NULL( w->id ) )
+	{
+		// Box3D's world table is full (B3_MAX_WORLDS live worlds).
+		free( w );
+		return NULL;
+	}
 	w->subSteps = subSteps;
 	w->constraintHertz = constraintHertz;
 	w->constraintDamping = constraintDamping > 0.0f ? constraintDamping : 2.0f;
@@ -378,28 +385,6 @@ EMSCRIPTEN_KEEPALIVE int rd_drive( rdWorld* w, int first, int count, float* driv
 	return 0;
 }
 
-// Joint friction (the velocity motor's torque cap) for one spherical or revolute joint.
-EMSCRIPTEN_KEEPALIVE int rd_joint_friction( rdWorld* w, int joint, float torque )
-{
-	if ( !finiteScalar( torque ) )
-		return RD_ERR_NONFINITE;
-	if ( torque < 0.0f )
-		return RD_ERR_PARAM;
-	if ( jointOk( w, joint, RD_JOINT_SPHERICAL ) )
-	{
-		b3SphericalJoint_EnableMotor( w->joints[joint], torque > 0.0f );
-		b3SphericalJoint_SetMaxMotorTorque( w->joints[joint], torque );
-		return 0;
-	}
-	if ( jointOk( w, joint, RD_JOINT_REVOLUTE ) )
-	{
-		b3RevoluteJoint_EnableMotor( w->joints[joint], torque > 0.0f );
-		b3RevoluteJoint_SetMaxMotorTorque( w->joints[joint], torque );
-		return 0;
-	}
-	return RD_ERR_INDEX;
-}
-
 // Body type for bodies [first, first + count): kinematic != 0 or dynamic.
 EMSCRIPTEN_KEEPALIVE int rd_set_kinematic( rdWorld* w, int first, int count, int kinematic )
 {
@@ -554,11 +539,6 @@ EMSCRIPTEN_KEEPALIVE int rd_step( rdWorld* w, float timeStep )
 	return 0;
 }
 
-EMSCRIPTEN_KEEPALIVE float rd_profile_step_ms( rdWorld* w )
-{
-	return w == NULL ? -1.0f : b3World_GetProfile( w->id ).step;
-}
-
 EMSCRIPTEN_KEEPALIVE int rd_awake_body_count( rdWorld* w )
 {
 	return w == NULL ? RD_ERR_STATE : b3World_GetAwakeBodyCount( w->id );
@@ -705,14 +685,6 @@ EMSCRIPTEN_KEEPALIVE int rd_pin_update( rdWorld* w, int pin, const float* frame,
 	b3MotorJoint_SetMaxSpringForce( w->pinJoint[pin], maxForce );
 	b3MotorJoint_SetMaxSpringTorque( w->pinJoint[pin], maxTorque );
 	return 0;
-}
-
-EMSCRIPTEN_KEEPALIVE float rd_pin_force( rdWorld* w, int pin )
-{
-	if ( w == NULL || pin < 0 || pin >= w->pinCount )
-		return -1.0f;
-	b3Vec3 f = b3Joint_GetConstraintForce( w->pinJoint[pin] );
-	return sqrtf( f.x * f.x + f.y * f.y + f.z * f.z );
 }
 
 // Closest ray hit against ragdoll bodies. ray: origin xyz, translation xyz. out: point(3), normal(3), fraction.

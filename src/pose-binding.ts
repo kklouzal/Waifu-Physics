@@ -104,7 +104,8 @@ export class PoseBinding {
 
   /** Body world frames (FRAME_FLOATS each) from the bones' current world matrices. */
   readFrames(out: Float32Array): void {
-    this.keys.forEach((key, i) => {
+    for (let i = 0; i < this.keys.length; i++) {
+      const key = this.keys[i]!;
       key.bone.matrixWorld.decompose(v1, q1, s1);
       q1.multiply(key.oqInv).normalize();
       const o = i * FRAME_FLOATS;
@@ -115,7 +116,7 @@ export class PoseBinding {
       out[o + 4] = q1.y;
       out[o + 5] = q1.z;
       out[o + 6] = q1.w;
-    });
+    }
   }
 
   /**

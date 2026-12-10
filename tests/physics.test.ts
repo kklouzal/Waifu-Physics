@@ -292,3 +292,30 @@ test("pose binding: reading the rest pose gives the body frames; writing them ba
   binding.write(turned, 0.5, 1.3, FRAME_FLOATS);
   assert.ok(Math.abs(h.bones.get("hips")!.quaternion.angleTo(before[0]![1]) - 0.2) < 1e-3);
 });
+
+test("worlds are released: build-step-dispose cycles keep memory flat; a full world table is rejected, not reached", async () => {
+  // A fresh engine: the table test below raises this engine's memory high-water mark.
+  const e = await loadPhysicsEngine({ simd: () => wasm("box3d.simd.wasm"), scalar: () => wasm("box3d.scalar.wasm") });
+  const { spec } = rig();
+  for (let i = 0; i < 10; i++) simulate(e, spec, 20, "handR");
+  const warm = e.memoryBytes;
+  for (let i = 0; i < 300; i++) simulate(e, spec, 20, "handR");
+  assert.equal(e.worldCount, 0);
+  assert.equal(e.memoryBytes, warm, "memory grew across world cycles");
+  // Box3D holds at most 128 live worlds; the next create throws instead of handing out a null world.
+  const live = [];
+  let rejected: unknown = null;
+  for (let i = 0; i < 129; i++) {
+    try {
+      live.push(e.createWorld());
+    } catch (error) {
+      rejected = error;
+      break;
+    }
+  }
+  assert.equal(live.length, 128);
+  assert.ok(rejected instanceof PhysicsInputError);
+  for (const w of live) w.dispose();
+  e.createWorld().dispose();
+  e.dispose();
+});

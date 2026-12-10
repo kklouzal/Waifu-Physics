@@ -73,6 +73,10 @@ bounds. The shim therefore validates every value it receives: non-finite numbers
 before anything changes, and the binding throws `PhysicsInputError`. Batch calls (`track`, `drive`, `read`,
 `setBodies`, `clampSpeeds`) cross the boundary once per frame through a scratch region allocated once.
 
+Each world owns its Box3D memory until `dispose()`. Box3D holds at most 128 live worlds; `createWorld` throws
+`PhysicsInputError` when that table is full rather than returning an unusable world. WASM memory grows to its
+high-water mark and does not shrink (`engine.memoryBytes`).
+
 `buildRagdollSpec` throws `RagdollSpecError` for rigs missing a required bone or producing a non-finite or
 empty body, so such a spec never reaches the engine.
 
@@ -98,4 +102,5 @@ the application's scenario suite; the upstream API is still 0.x.
 
 ## Licence
 
-MIT (`LICENSE`). Box3D is MIT, Copyright (c) 2026 Erin Catto (`THIRD_PARTY_NOTICES.md`).
+MIT (`LICENSE`). Box3D is MIT, Copyright (c) 2026 Erin Catto; the Emscripten runtime and its musl-based C
+library in the WASM modules are MIT as well (`THIRD_PARTY_NOTICES.md`).

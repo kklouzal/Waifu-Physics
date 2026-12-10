@@ -29,5 +29,5 @@ export {
   type RagdollJoint,
   type RagdollSpec
 } from "./humanoid-ragdoll.js";
-export { DEFAULT_HIP_RANGE, GRAVITY, jointGroups, LOAD_FACTOR_CAP, MAX_SPRING_HERTZ, Ragdoll, type GrabOptions, type HipRange, type RagdollOptions } from "./ragdoll.js";
+export { DEFAULT_HIP_RANGE, GRAVITY, LOAD_FACTOR_CAP, MAX_SPRING_HERTZ, Ragdoll, type GrabOptions, type HipRange, type RagdollOptions } from "./ragdoll.js";
 export { PoseBinding } from "./pose-binding.js";

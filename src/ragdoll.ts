@@ -12,7 +12,7 @@
  */
 import * as THREE from "three";
 import { BODY_STATE_FLOATS, DRIVE_FLOATS, FRAME_FLOATS, type PhysicsWorld } from "./engine.js";
-import { overlappingPairs, segmentDistance, type BodyName, type JointGroup, type RagdollSpec } from "./humanoid-ragdoll.js";
+import { overlappingPairs, segmentDistance, type BodyName, type RagdollSpec } from "./humanoid-ragdoll.js";
 
 export const GRAVITY = 9.81;
 export const LOAD_FACTOR_CAP = 8;
@@ -79,7 +79,8 @@ export class Ragdoll {
   private grabRamp: { t: number; duration: number; hertz: number; damping: number; maxForce: number; hertzFrom: number; forceFrom: number } | null = null;
   private readonly grabLocal = new THREE.Vector3();
   private supportPin = -1;
-  private readonly frameScratch = new Float32Array(FRAME_FLOATS);
+  /** Body pairs (i * 64 + j, i < j) whose collision is disabled. */
+  private readonly filtered = new Set<number>();
 
   constructor(
     readonly world: PhysicsWorld,
@@ -364,7 +365,7 @@ export class Ragdoll {
     this.world.grabTune(ramp.hertz, ramp.damping, ramp.maxForce * Math.min(1, Math.max(0, k)));
   }
 
-    grabForce(): number {
+  grabForce(): number {
     return this.grabbed >= 0 ? this.world.grabForce() : 0;
   }
 
@@ -388,10 +389,6 @@ export class Ragdoll {
       this.supportPin = this.world.pin(this.first + hips, frame, Math.min(MAX_SPRING_HERTZ, hertz * k), Math.min(MAX_SPRING_HERTZ, (hertz + 1) * k), 1, 0, 0);
     }
     this.world.pinUpdate(this.supportPin, frame, dt, strength * 1.5 * mg, strength * 0.6 * mg * this.scale);
-  }
-
-  supportForce(): number {
-    return this.supportPin < 0 ? 0 : this.world.pinForce(this.supportPin);
   }
 
   /** Per-body speed limits after a step: hands and feet to maxDistalAng rad/s, every body to maxLin m/s. Returns the count clamped. */
@@ -437,20 +434,21 @@ export class Ragdoll {
     }
     return added;
   }
-  private readonly filtered = new Set<number>();
 
   /** Joint anchor separation (m) per joint, from the current state. */
   separations(out: Float32Array = new Float32Array(this.spec.joints.length)): Float32Array {
     const [a, b] = TMP_V;
     const [qa, qb] = TMP_Q;
-    this.spec.joints.forEach((j, k) => {
+    const joints = this.spec.joints;
+    for (let k = 0; k < joints.length; k++) {
+      const j = joints[k]!;
       this.bodyPose(j.parent, a, qa);
       this.bodyPose(j.child, b, qb);
       const pa = TMP_V[2].copy(j.frameA.position).multiplyScalar(this.scale).applyQuaternion(qa).add(a);
       const ax = pa.x, ay = pa.y, az = pa.z;
       const pb = TMP_V[2].copy(j.frameB.position).multiplyScalar(this.scale).applyQuaternion(qb).add(b);
       out[k] = Math.hypot(ax - pb.x, ay - pb.y, az - pb.z);
-    });
+    }
     return out;
   }
 
@@ -468,20 +466,4 @@ export class Ragdoll {
     }
     return { maxLinear, maxAngular, finite };
   }
-
-  /** Writes body i's world frame into out at offset (FRAME_FLOATS). */
-  frameOf(i: number, out: Float32Array, offset = 0): void {
-    const o = i * BODY_STATE_FLOATS;
-    for (let k = 0; k < FRAME_FLOATS; k++) out[offset + k] = this.state[o + k]!;
-  }
-
-  /** Scratch for single-frame calls. */
-  get scratchFrame(): Float32Array {
-    return this.frameScratch;
-  }
-}
-
-/** Joint group per joint, for per-group tone tables. */
-export function jointGroups(spec: RagdollSpec): JointGroup[] {
-  return spec.joints.map((j) => j.group);
 }

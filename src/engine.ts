@@ -130,6 +130,7 @@ export class PhysicsEngine {
     const g = options.gravity ?? [0, -9.81, 0];
     const subSteps = options.subSteps ?? 16;
     const handle = this.call("rd_world_create", g[0], g[1], g[2], subSteps, options.contactHertz ?? 0, options.maxLinearSpeed ?? 0, options.constraintHertz ?? 0, options.constraintDamping ?? 0, options.enableSleep ? 1 : 0);
+    // 0: invalid options, or Box3D's world table is full (worlds that were never disposed).
     if (!handle) throw new PhysicsInputError("createWorld", -5);
     const world = new PhysicsWorld(this, handle, () => this.worlds.delete(world));
     this.worlds.add(world);
@@ -146,6 +147,7 @@ export class PhysicsEngine {
   /** @internal Copies values into scratch at a float offset; returns the byte pointer. */
   put(offset: number, values: ArrayLike<number>, count = values.length): number {
     if (offset + count > SCRATCH_FLOATS) throw new Error("waifu-physics: scratch overflow");
+    if (count > values.length) throw new Error(`waifu-physics: ${values.length} values given, ${count} needed`);
     const heap = this.module.HEAPF32;
     const base = this.scratch / 4 + offset;
     if (values instanceof Float32Array) heap.set(count === values.length ? values : values.subarray(0, count), base);
@@ -273,10 +275,6 @@ export class PhysicsWorld {
     this.check("drive", e.call("rd_drive", this.handle, first, count, e.put(0, drives, count * DRIVE_FLOATS)));
   }
 
-  jointFriction(joint: number, torque: number): void {
-    this.check("jointFriction", this.live().call("rd_joint_friction", this.handle, joint, torque));
-  }
-
   setKinematic(first: number, count: number, kinematic: boolean): void {
     this.check("setKinematic", this.live().call("rd_set_kinematic", this.handle, first, count, kinematic ? 1 : 0));
   }
@@ -308,11 +306,6 @@ export class PhysicsWorld {
 
   step(timeStep: number): void {
     this.check("step", this.live().call("rd_step", this.handle, timeStep));
-  }
-
-  /** Box3D's own timing of the last step (ms). */
-  profileStepMs(): number {
-    return this.live().call("rd_profile_step_ms", this.handle);
   }
 
   awakeBodyCount(): number {
@@ -351,12 +344,6 @@ export class PhysicsWorld {
   pinUpdate(pin: number, frame: ArrayLike<number>, timeStep: number, maxForce: number, maxTorque: number): void {
     const e = this.live();
     this.check("pinUpdate", e.call("rd_pin_update", this.handle, pin, e.put(0, frame, 7), timeStep, maxForce, maxTorque));
-  }
-
-  pinForce(pin: number): number {
-    const f = this.live().call("rd_pin_force", this.handle, pin);
-    if (f < 0) throw new PhysicsInputError("pinForce", -4);
-    return f;
   }
 
   /** Closest hit of a ray (origin, translation) against ragdoll bodies, or null. */
