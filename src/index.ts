@@ -42,7 +42,23 @@ export {
 } from "./humanoid-ragdoll.js";
 export { DEFAULT_HIP_RANGE, GRAVITY, LOAD_FACTOR_CAP, MAX_SPRING_HERTZ, Ragdoll, type GrabOptions, type HipRange, type RagdollOptions } from "./ragdoll.js";
 export { PoseBinding } from "./pose-binding.js";
-export { MAX_QUERY_SPHERES, MAX_SPHERE_PLANES, SPHERE_IGNORE_BITS, SPHERE_QUERY_FLOATS, SpherePlaneBatch, type SpherePlaneFilter } from "./sphere-planes.js";
+export {
+  ENTRY_PLANE,
+  ENTRY_SHAPE,
+  MAX_QUERY_SHAPES,
+  MAX_QUERY_SPHERES,
+  MAX_SPHERE_ENTRIES,
+  SHAPE_BOX,
+  SHAPE_CAPSULE,
+  SHAPE_SPHERE,
+  SPHERE_ENTRY_FLOATS,
+  SPHERE_IGNORE_BITS,
+  SPHERE_QUERY_FLOATS,
+  SPHERE_SHAPE_FLOATS,
+  SphereQueryBatch,
+  type ContactPlane,
+  type SphereQueryFilter
+} from "./sphere-query.js";
 export { CHAIN_IO_FLOATS, ChainSet, DRIVE_TUNE_FLOATS, LOCAL_FLOATS, type ChainCapsule, type ChainFilter, type ChainLinkSpec, type ChainPairSpec } from "./chains.js";
 export {
   capsuleMass,
