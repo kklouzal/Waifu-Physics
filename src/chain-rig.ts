@@ -240,6 +240,8 @@ export class ChainRig {
   private prevTime = 0;
   private curTime = 0;
   private stepTime = 0;
+  /** The next step starts the physics clock at the sample time. */
+  private stepSync = true;
   private readonly prevLocal: Float32Array;
   private readonly curLocal: Float32Array;
   private readonly drives: Float32Array;
@@ -535,6 +537,7 @@ export class ChainRig {
       this.curDriver.set(next);
       this.prevDriver.set(next);
       this.prevTime = this.curTime = this.stepTime;
+      this.stepSync = true;
       this.sampled = true;
       return;
     }
@@ -567,6 +570,7 @@ export class ChainRig {
     for (let i = 0; i < this.drivers.length; i++) writeFrame(this.drivers[i]!.bone, this.curDriver, i * FRAME_FLOATS);
     this.prevDriver.set(this.curDriver);
     this.prevTime = this.curTime = this.stepTime;
+    this.stepSync = true;
     this.links.forEach((l, i) => {
       for (const buffer of [this.prevLocal, this.curLocal]) buffer.set([l.bone.quaternion.x, l.bone.quaternion.y, l.bone.quaternion.z, l.bone.quaternion.w, 1], i * LOCAL_FLOATS);
     });
@@ -576,15 +580,21 @@ export class ChainRig {
 
   /**
    * Before a world step of dt: drivers move to their pose at the step's end time, interpolated between the last two
-   * samples by time (or extrapolated by at most one step past the last one), so their velocities are smooth whatever
-   * the phase of the steps against the frames (the world may take 0, 1 or 2 steps in a frame).
+   * samples by time, so their velocities are smooth whatever the phase of the steps against the frames (the world
+   * may take 0, 1 or 2 steps in a frame). A step past the last sample holds it (no extrapolation: a step that runs
+   * before the frame's sample lags it by that frame instead of overshooting it).
    */
   preStep(dt: number): void {
+    // After a placement the first step ends at the sample (physics time starts where the pose was taken).
+    if (this.stepSync) {
+      this.stepTime = this.curTime - dt;
+      this.stepSync = false;
+    }
     this.stepTime += dt;
     const span = this.curTime - this.prevTime;
     // Physics and frame time drift apart only through dropped time (a long frame): resynchronise.
     if (Math.abs(this.stepTime - this.curTime) > 2 * dt + span) this.stepTime = this.curTime;
-    const u = span > 0 ? Math.min(Math.max((this.stepTime - this.prevTime) / span, 0), 1 + dt / Math.max(span, dt)) : 1;
+    const u = span > 0 ? Math.min(Math.max((this.stepTime - this.prevTime) / span, 0), 1) : 1;
     const a = this.prevDriver;
     const b = this.curDriver;
     const o = this.stepDriver;
@@ -595,17 +605,7 @@ export class ChainRig {
       o[f + 2] = a[f + 2]! + (b[f + 2]! - a[f + 2]!) * u;
       q1.set(a[f + 3]!, a[f + 4]!, a[f + 5]!, a[f + 6]!);
       q2.set(b[f + 3]!, b[f + 4]!, b[f + 5]!, b[f + 6]!);
-      if (u <= 1) q1.slerp(q2, u);
-      else {
-        // Beyond the last sample: continue its turn, (q_b q_a^-1)^(u - 1) q_b.
-        const d = q1.invert().premultiply(q2);
-        if (d.w < 0) d.set(-d.x, -d.y, -d.z, -d.w);
-        const angle = 2 * Math.acos(Math.min(1, d.w));
-        const sn = Math.sqrt(Math.max(0, 1 - d.w * d.w));
-        const half = (angle * (u - 1)) / 2;
-        const k = sn > 1e-6 ? Math.sin(half) / sn : 0;
-        q1.set(d.x * k, d.y * k, d.z * k, Math.cos(half)).multiply(q2).normalize();
-      }
+      q1.slerp(q2, u);
       o[f + 3] = q1.x;
       o[f + 4] = q1.y;
       o[f + 5] = q1.z;
