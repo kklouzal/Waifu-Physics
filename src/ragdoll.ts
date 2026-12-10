@@ -11,7 +11,7 @@
  * - Joint stretch under a whole-body hang depends on the substep count (16 holds it to millimetres).
  */
 import * as THREE from "three";
-import { BODY_STATE_FLOATS, DRIVE_FLOATS, FRAME_FLOATS, type PhysicsWorld } from "./engine.js";
+import { BODY_STATE_FLOATS, DRIVE_FLOATS, FRAME_FLOATS, type CollisionFilter, type PhysicsWorld } from "./engine.js";
 import { overlappingPairs, segmentDistance, type BodyName, type RagdollSpec } from "./humanoid-ragdoll.js";
 
 export const GRAVITY = 9.81;
@@ -31,6 +31,8 @@ export interface RagdollOptions {
   distalFriction?: number;
   /** Joint friction as a share of the subtree's gravity moment. Default 0.05. */
   frictionShare?: number;
+  /** Collision filter of every body (default: the native ragdoll category, colliding with everything). */
+  filter?: CollisionFilter;
 }
 
 export interface GrabOptions {
@@ -93,78 +95,105 @@ export class Ragdoll {
     if (frames.length < n * FRAME_FLOATS) throw new Error("ragdoll: initial frames too short");
     this.n = n;
     const distal = options.distalFriction ?? 0.7;
+    // Contiguous indices for the batch calls (a world that replaced bodies has free slots scattered).
+    world.reserveBodies(n);
+    world.reserveJoints(spec.joints.length);
     let first = -1;
-    spec.bodies.forEach((b, i) => {
-      const r = b.radius * scale;
-      const len = b.c1.distanceTo(b.c2) * scale;
-      const volume = Math.PI * r * r * len + (4 / 3) * Math.PI * r ** 3;
-      const isDistal = b.kind === "hand" || b.kind === "foot";
-      const id = world.addCapsule(frames.subarray(i * FRAME_FLOATS, (i + 1) * FRAME_FLOATS), {
-        c1: [b.c1.x * scale, b.c1.y * scale, b.c1.z * scale],
-        c2: [b.c2.x * scale, b.c2.y * scale, b.c2.z * scale],
-        radius: r,
-        density: (b.massShare * massKg) / volume,
-        friction: isDistal ? distal : 0.7,
-        linearDamping: 0.05,
-        // Light distal bodies whip at release (89 rad/s hands in the spike): more angular damping there.
-        angularDamping: isDistal ? 1.0 : 0.15,
-        kinematic: options.kinematic ?? true
+    // A rejected value part-way leaves nothing behind in a shared world: the bodies made so far go (with
+    // their joints and filters).
+    const created: number[] = [];
+    try {
+      spec.bodies.forEach((b, i) => {
+        const r = b.radius * scale;
+        const len = b.c1.distanceTo(b.c2) * scale;
+        const volume = Math.PI * r * r * len + (4 / 3) * Math.PI * r ** 3;
+        const isDistal = b.kind === "hand" || b.kind === "foot";
+        const id = world.addCapsule(frames.subarray(i * FRAME_FLOATS, (i + 1) * FRAME_FLOATS), {
+          c1: [b.c1.x * scale, b.c1.y * scale, b.c1.z * scale],
+          c2: [b.c2.x * scale, b.c2.y * scale, b.c2.z * scale],
+          radius: r,
+          density: (b.massShare * massKg) / volume,
+          friction: isDistal ? distal : 0.7,
+          linearDamping: 0.05,
+          // Light distal bodies whip at release (89 rad/s hands in the spike): more angular damping there.
+          angularDamping: isDistal ? 1.0 : 0.15,
+          kinematic: options.kinematic ?? true
+        });
+        created.push(id);
+        if (first < 0) first = id;
+        else if (id !== first + i) throw new Error("ragdoll: body indices are not contiguous");
       });
-      if (first < 0) first = id;
-      else if (id !== first + i) throw new Error("ragdoll: body indices are not contiguous");
-    });
-    this.first = first;
-    this.kinematic = new Uint8Array(n).fill(options.kinematic === false ? 0 : 1);
-    // From the shares (the engine reports 0 for kinematic bodies); the densities above give the same.
-    this.masses = Float32Array.from(spec.bodies, (b) => b.massShare * massKg);
-    this.mass = this.masses.reduce((a, b) => a + b, 0);
+      this.first = first;
+      // Never asleep: the drives, grab and pins act every step (a shared world lets props and chains sleep).
+      world.setSleepEnabled(first, n, false);
+      if (options.filter) world.setFilter(first, n, options.filter);
+      this.kinematic = new Uint8Array(n).fill(options.kinematic === false ? 0 : 1);
+      // From the shares (the engine reports 0 for kinematic bodies); the densities above give the same.
+      this.masses = Float32Array.from(spec.bodies, (b) => b.massShare * massKg);
+      this.mass = this.masses.reduce((a, b) => a + b, 0);
 
-    // Load factors and friction from the rest pose (root units; the factors are scale-free).
-    const centre = spec.bodies.map((b) => b.c1.clone().add(b.c2).multiplyScalar(0.5).applyQuaternion(b.quaternion).add(b.position));
-    const selfI = spec.bodies.map((b, i) => 0.5 * this.masses[i]! * b.radius * b.radius + (this.masses[i]! * b.c1.distanceToSquared(b.c2)) / 12);
-    const inSubtree = (k: number, rootIndex: number) => {
-      for (let i = k; i >= 0; i = spec.bodies[i]!.parentIndex) if (i === rootIndex) return true;
-      return false;
-    };
-    const share = options.frictionShare ?? 0.05;
-    this.loadFactor = new Float32Array(spec.joints.length);
-    this.friction = new Float32Array(spec.joints.length);
-    spec.joints.forEach((j, k) => {
-      const child = spec.bodies[j.child]!;
-      const anchor = j.frameB.position.clone().applyQuaternion(child.quaternion).add(child.position);
-      let Isub = 0;
-      let moment = 0;
-      spec.bodies.forEach((_, m) => {
-        if (!inSubtree(m, j.child)) return;
-        Isub += this.masses[m]! * centre[m]!.distanceToSquared(anchor) + selfI[m]!;
-        moment += this.masses[m]! * GRAVITY * centre[m]!.distanceTo(anchor) * scale;
+      // Load factors and friction from the rest pose (root units; the factors are scale-free).
+      const centre = spec.bodies.map((b) => b.c1.clone().add(b.c2).multiplyScalar(0.5).applyQuaternion(b.quaternion).add(b.position));
+      const selfI = spec.bodies.map((b, i) => 0.5 * this.masses[i]! * b.radius * b.radius + (this.masses[i]! * b.c1.distanceToSquared(b.c2)) / 12);
+      const inSubtree = (k: number, rootIndex: number) => {
+        for (let i = k; i >= 0; i = spec.bodies[i]!.parentIndex) if (i === rootIndex) return true;
+        return false;
+      };
+      const share = options.frictionShare ?? 0.05;
+      this.loadFactor = new Float32Array(spec.joints.length);
+      this.friction = new Float32Array(spec.joints.length);
+      spec.joints.forEach((j, k) => {
+        const child = spec.bodies[j.child]!;
+        const anchor = j.frameB.position.clone().applyQuaternion(child.quaternion).add(child.position);
+        let Isub = 0;
+        let moment = 0;
+        spec.bodies.forEach((_, m) => {
+          if (!inSubtree(m, j.child)) return;
+          Isub += this.masses[m]! * centre[m]!.distanceToSquared(anchor) + selfI[m]!;
+          moment += this.masses[m]! * GRAVITY * centre[m]!.distanceTo(anchor) * scale;
+        });
+        const Ichild = this.masses[j.child]! * centre[j.child]!.distanceToSquared(anchor) + selfI[j.child]!;
+        this.loadFactor[k] = Math.min(LOAD_FACTOR_CAP, Math.sqrt(Isub / Ichild));
+        this.friction[k] = share * moment;
       });
-      const Ichild = this.masses[j.child]! * centre[j.child]!.distanceToSquared(anchor) + selfI[j.child]!;
-      this.loadFactor[k] = Math.min(LOAD_FACTOR_CAP, Math.sqrt(Isub / Ichild));
-      this.friction[k] = share * moment;
-    });
-    const frame = (f: { position: THREE.Vector3; quaternion: THREE.Quaternion }) => [f.position.x * scale, f.position.y * scale, f.position.z * scale, f.quaternion.x, f.quaternion.y, f.quaternion.z, f.quaternion.w];
-    let jointFirst = -1;
-    spec.joints.forEach((j, k) => {
-      const frames14 = [...frame(j.frameA), ...frame(j.frameB)];
-      const id =
-        j.type === "spherical"
-          ? world.addSpherical(first + j.parent, first + j.child, frames14, j.cone, -j.twist, j.twist, this.friction[k]!)
-          : world.addRevolute(first + j.parent, first + j.child, frames14, j.lower, j.upper, this.friction[k]!);
-      if (jointFirst < 0) jointFirst = id;
-      else if (id !== jointFirst + k) throw new Error("ragdoll: joint indices are not contiguous");
-    });
-    this.jointFirst = jointFirst;
-    this.jointCount = spec.joints.length;
-    this.filteredPairs = overlappingPairs(spec);
-    for (const [a, b] of this.filteredPairs) {
-      world.disableCollision(first + a, first + b);
-      this.filtered.add(Math.min(a, b) * 64 + Math.max(a, b));
+      const frame = (f: { position: THREE.Vector3; quaternion: THREE.Quaternion }) => [f.position.x * scale, f.position.y * scale, f.position.z * scale, f.quaternion.x, f.quaternion.y, f.quaternion.z, f.quaternion.w];
+      let jointFirst = -1;
+      spec.joints.forEach((j, k) => {
+        const frames14 = [...frame(j.frameA), ...frame(j.frameB)];
+        const id =
+          j.type === "spherical"
+            ? world.addSpherical(first + j.parent, first + j.child, frames14, j.cone, -j.twist, j.twist, this.friction[k]!)
+            : world.addRevolute(first + j.parent, first + j.child, frames14, j.lower, j.upper, this.friction[k]!);
+        if (jointFirst < 0) jointFirst = id;
+        else if (id !== jointFirst + k) throw new Error("ragdoll: joint indices are not contiguous");
+      });
+      this.jointFirst = jointFirst;
+      this.jointCount = spec.joints.length;
+      this.filteredPairs = overlappingPairs(spec);
+      for (const [a, b] of this.filteredPairs) {
+        world.disableCollision(first + a, first + b);
+        this.filtered.add(Math.min(a, b) * 64 + Math.max(a, b));
+      }
+    } catch (error) {
+      for (const id of created) world.destroyBody(id);
+      throw error;
     }
     this.state = new Float32Array(n * BODY_STATE_FLOATS);
     this.drives = new Float32Array(spec.joints.length * DRIVE_FLOATS);
     this.speedLimits = new Float32Array(2 * n);
     this.read();
+  }
+
+  /**
+   * Removes the ragdoll from its world: its bodies, and with them its joints, filters, support pin and a
+   * grab on it (the world frees their slots). The world stays; this object must not be used again.
+   */
+  dispose(): void {
+    if (this.world.disposed) return;
+    for (let i = 0; i < this.n; i++) this.world.destroyBody(this.first + i);
+    this.grabbed = -1;
+    this.grabRamp = null;
+    this.supportPin = -1;
   }
 
   /** Metres per root unit. */

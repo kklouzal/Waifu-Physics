@@ -41,10 +41,17 @@ export const DRIVE_FLOATS = 6;
 const SCRATCH_FLOATS = 4096;
 
 /**
- * Bodies a world can ever hold (RD_MAX_BODIES in native/rd_box3d.c): a destroyed body keeps its index,
- * so a world that keeps replacing bodies must be rebuilt before it reaches this.
+ * Bodies a world holds at once (RD_MAX_BODIES in native/rd_box3d.c). Destroyed bodies free their slots
+ * (and their joints', pins' and grab's), which later bodies reuse: an index is valid until its body is
+ * destroyed, and must then be forgotten by its owner.
  */
-export const MAX_WORLD_BODIES = 64;
+export const MAX_WORLD_BODIES = 512;
+/** Joints a world holds at once (RD_MAX_JOINTS). */
+export const MAX_WORLD_JOINTS = 1024;
+/** Support pins a world holds at once (RD_MAX_PINS). */
+export const MAX_WORLD_PINS = 8;
+/** Collision categories the native defaults give static boxes and capsules (rd_add_static_box, rd_add_capsule). */
+export const DEFAULT_CATEGORY = { static: 1, ragdoll: 2 } as const;
 
 export type WasmSource = BufferSource | Response | PromiseLike<Response | BufferSource>;
 
@@ -241,6 +248,45 @@ export interface CapsuleOptions {
   kinematic?: boolean;
 }
 
+/** Body type of addBody. */
+export type BodyType = "static" | "kinematic" | "dynamic";
+
+export interface BodyOptions {
+  type: BodyType;
+  linearDamping?: number;
+  angularDamping?: number;
+  gravityScale?: number;
+  /** Sleep speed threshold (m/s); default Box3D's (0.05). */
+  sleepThreshold?: number;
+  /** Continuous collision against dynamic and kinematic bodies too (static ones always): small fast props. */
+  bullet?: boolean;
+  /** Default true. */
+  enableSleep?: boolean;
+}
+
+/** A body-local shape for addShape. Hull points: 4..1024 (the hull keeps at most 32 vertices). */
+export type ShapeSpec =
+  | { kind: "box"; centre?: ArrayLike<number>; rotation?: ArrayLike<number>; half: ArrayLike<number> }
+  | { kind: "capsule"; c1: ArrayLike<number>; c2: ArrayLike<number>; radius: number }
+  | { kind: "sphere"; centre?: ArrayLike<number>; radius: number }
+  | { kind: "hull"; points: ArrayLike<number> };
+
+export interface ShapeMaterial {
+  /** kg/m^3; must be > 0 on a dynamic body. */
+  density: number;
+  friction?: number;
+  restitution?: number;
+  rollingResistance?: number;
+}
+
+/** Collision filter: a shape pair collides when each one's category is in the other's mask. */
+export interface CollisionFilter {
+  category: number;
+  mask: number;
+}
+
+export const HULL_MAX_POINTS = 1024;
+
 export interface RayHit {
   body: number;
   point: [number, number, number];
@@ -389,6 +435,90 @@ export class PhysicsWorld {
   pinUpdate(pin: number, frame: ArrayLike<number>, timeStep: number, maxForce: number, maxTorque: number): void {
     const e = this.live();
     this.check("pinUpdate", e.call("rd_pin_update", this.handle, pin, e.put(0, frame, 7), timeStep, maxForce, maxTorque));
+  }
+
+  // --- Persistent scenes and rigid bodies (native section "Persistent scenes and rigid bodies") ---
+
+  /** Moves allocation to the first run of n free body slots: the next n bodies get contiguous indices. Returns its first index. */
+  reserveBodies(n: number): number {
+    return this.check("reserveBodies", this.live().call("rd_reserve_bodies", this.handle, n));
+  }
+
+  /** The same for joints. */
+  reserveJoints(n: number): number {
+    return this.check("reserveJoints", this.live().call("rd_reserve_joints", this.handle, n));
+  }
+
+  /** A body without shapes at a world frame (FRAME_FLOATS); add shapes with addShape. */
+  addBody(frame: ArrayLike<number>, o: BodyOptions): number {
+    const e = this.live();
+    const params = [o.linearDamping ?? 0, o.angularDamping ?? 0, o.gravityScale ?? 1, o.sleepThreshold ?? 0, o.bullet ? 1 : 0, o.enableSleep === false ? 0 : 1];
+    const type = o.type === "static" ? 0 : o.type === "kinematic" ? 1 : 2;
+    return this.check("addBody", e.call("rd_add_body", this.handle, e.put(0, frame, 7), e.put(8, params), type));
+  }
+
+  /** Adds a shape (mass from its density on a dynamic body). */
+  addShape(body: number, shape: ShapeSpec, material: ShapeMaterial, filter: CollisionFilter): void {
+    const e = this.live();
+    let geom: ArrayLike<number>;
+    let kind: number;
+    let count = 1;
+    switch (shape.kind) {
+      case "box": {
+        const c = shape.centre ?? [0, 0, 0];
+        const q = shape.rotation ?? [0, 0, 0, 1];
+        geom = [c[0]!, c[1]!, c[2]!, q[0]!, q[1]!, q[2]!, q[3]!, shape.half[0]!, shape.half[1]!, shape.half[2]!];
+        kind = 1;
+        break;
+      }
+      case "capsule":
+        geom = [shape.c1[0]!, shape.c1[1]!, shape.c1[2]!, shape.c2[0]!, shape.c2[1]!, shape.c2[2]!, shape.radius];
+        kind = 2;
+        break;
+      case "sphere": {
+        const c = shape.centre ?? [0, 0, 0];
+        geom = [c[0]!, c[1]!, c[2]!, shape.radius];
+        kind = 3;
+        break;
+      }
+      case "hull":
+        if (shape.points.length % 3 !== 0 || shape.points.length > 3 * HULL_MAX_POINTS) throw new PhysicsInputError("addShape", -5);
+        geom = shape.points;
+        count = shape.points.length / 3;
+        kind = 4;
+        break;
+    }
+    const m = [material.density, material.friction ?? 0.6, material.restitution ?? 0, material.rollingResistance ?? 0];
+    const material4 = 3 * HULL_MAX_POINTS + 8;
+    this.check("addShape", e.call("rd_add_shape", this.handle, body, kind, e.put(0, geom), count, e.put(material4, m), filter.category | 0, filter.mask | 0));
+  }
+
+  /** Collision filter of every shape of bodies [first, first + count). */
+  setFilter(first: number, count: number, filter: CollisionFilter): void {
+    this.check("setFilter", this.live().call("rd_set_filter", this.handle, first, count, filter.category | 0, filter.mask | 0));
+  }
+
+  /** Whether bodies [first, first + count) may sleep. */
+  setSleepEnabled(first: number, count: number, enabled: boolean): void {
+    this.check("setSleepEnabled", this.live().call("rd_set_sleep_enabled", this.handle, first, count, enabled ? 1 : 0));
+  }
+
+  /** Wakes a body (and its island), or puts it to sleep. */
+  setAwake(body: number, awake: boolean): void {
+    this.check("setAwake", this.live().call("rd_set_awake", this.handle, body, awake ? 1 : 0));
+  }
+
+  /** Awake state per body of [first, first + count) into out (1 awake, 0 asleep or static, -1 free slot); returns the number awake. */
+  awakeStates(first: number, count: number, out: Float32Array): number {
+    const e = this.live();
+    const awake = this.check("awakeStates", e.call("rd_awake_states", this.handle, first, count, e.pointer(0)));
+    e.take(0, out, count);
+    return awake;
+  }
+
+  /** Removes a support pin; its slot is reused. */
+  unpin(pin: number): void {
+    this.check("unpin", this.live().call("rd_unpin", this.handle, pin));
   }
 
   /** Closest hit of a ray (origin, translation) against ragdoll bodies, or null. */
