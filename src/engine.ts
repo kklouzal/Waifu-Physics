@@ -516,6 +516,11 @@ export class PhysicsWorld {
     return awake;
   }
 
+  /** Sets a dynamic body's mass (kg), scaling its inertia with it (a prop's real mass whatever its hull's volume). */
+  setMass(body: number, kg: number): void {
+    this.check("setMass", this.live().call("rd_set_mass", this.handle, body, kg));
+  }
+
   /** Removes a support pin; its slot is reused. */
   unpin(pin: number): void {
     this.check("unpin", this.live().call("rd_unpin", this.handle, pin));
