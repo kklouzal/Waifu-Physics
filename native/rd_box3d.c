@@ -7,8 +7,11 @@
 //   normalised when its norm is within 1e-2 of 1 and rejected (RD_ERR_QUAT) otherwise. The Box3D release
 //   build does not check its input (NaN hung the solver; a non-unit quaternion read out of bounds), so no
 //   caller value reaches Box3D unchecked.
-// * Bodies and joints are addressed by dense indices into per-world tables. A destroyed body keeps its
-//   slot (marked invalid); indices are never reused within a world.
+// * Bodies, joints and pins are addressed by indices into per-world tables. Destroying a body frees its
+//   slot and the slots of everything Box3D destroys with it (its joints, a pin or the grab on it); freed
+//   slots are reused, so a persistent world can replace bodies indefinitely. Allocation takes the next free
+//   slot from a cursor; rd_reserve_bodies / rd_reserve_joints move the cursor to the start of a free run, so
+//   a batch added next (a ragdoll) gets contiguous indices. A caller must forget an index it destroyed.
 // * Batch calls (rd_track, rd_drive, rd_read, rd_set_bodies, rd_clamp_speeds) exist so that one frame
 //   crosses the boundary a constant number of times, with no per-frame allocation.
 #include "box3d/box3d.h"
@@ -17,9 +20,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define RD_MAX_BODIES 64
-#define RD_MAX_JOINTS 160
-#define RD_MAX_PINS 4
+#define RD_MAX_BODIES 512
+#define RD_MAX_JOINTS 1024
+#define RD_MAX_PINS 8
 
 #define RD_ERR_FULL -1
 #define RD_ERR_NONFINITE -2
@@ -28,6 +31,7 @@
 #define RD_ERR_PARAM -5
 #define RD_ERR_STATE -6
 
+// Default collision categories (rd_set_filter replaces them per body): static boxes and ragdoll capsules.
 #define RD_CATEGORY_STATIC 1u
 #define RD_CATEGORY_RAGDOLL 2u
 
@@ -46,16 +50,19 @@ typedef struct rdWorld
 	float constraintDamping;
 	b3BodyId bodies[RD_MAX_BODIES];
 	unsigned char bodyValid[RD_MAX_BODIES];
+	// One past the highest slot ever used (range checks), and where the next allocation starts looking.
 	int bodyCount;
+	int bodyCursor;
 	b3JointId joints[RD_MAX_JOINTS];
 	unsigned char jointKind[RD_MAX_JOINTS];
 	int jointCount;
+	int jointCursor;
 	b3BodyId grabBody;
 	b3JointId grabJoint;
 	int hasGrab;
 	b3BodyId pinBody[RD_MAX_PINS];
 	b3JointId pinJoint[RD_MAX_PINS];
-	int pinCount;
+	unsigned char pinValid[RD_MAX_PINS];
 } rdWorld;
 
 static int allFinite( const float* v, int n )
@@ -153,12 +160,40 @@ EMSCRIPTEN_KEEPALIVE void rd_world_destroy( rdWorld* w )
 	free( w );
 }
 
+// The next free body slot at or after the cursor (wrapping), or -1 when the table is full.
+static int freeBodySlot( const rdWorld* w )
+{
+	for ( int k = 0; k < RD_MAX_BODIES; ++k )
+	{
+		int i = ( w->bodyCursor + k ) % RD_MAX_BODIES;
+		if ( !w->bodyValid[i] )
+			return i;
+	}
+	return -1;
+}
+
+static int freeJointSlot( const rdWorld* w )
+{
+	for ( int k = 0; k < RD_MAX_JOINTS; ++k )
+	{
+		int i = ( w->jointCursor + k ) % RD_MAX_JOINTS;
+		if ( w->jointKind[i] == 0 )
+			return i;
+	}
+	return -1;
+}
+
+// Records a created body in a free slot (callers check freeBodySlot first, before creating it).
 static int addBody( rdWorld* w, b3BodyId id )
 {
-	b3Body_SetUserData( id, (void*)(intptr_t)( w->bodyCount + 1 ) );
-	w->bodies[w->bodyCount] = id;
-	w->bodyValid[w->bodyCount] = 1;
-	return w->bodyCount++;
+	int i = freeBodySlot( w );
+	b3Body_SetUserData( id, (void*)(intptr_t)( i + 1 ) );
+	w->bodies[i] = id;
+	w->bodyValid[i] = 1;
+	w->bodyCursor = i + 1;
+	if ( i >= w->bodyCount )
+		w->bodyCount = i + 1;
+	return i;
 }
 
 // Static box (floor, seats, walls). frame: 7 floats; half: 3 floats.
@@ -166,7 +201,7 @@ EMSCRIPTEN_KEEPALIVE int rd_add_static_box( rdWorld* w, const float* frame, cons
 {
 	if ( w == NULL )
 		return RD_ERR_STATE;
-	if ( w->bodyCount >= RD_MAX_BODIES )
+	if ( freeBodySlot( w ) < 0 )
 		return RD_ERR_FULL;
 	b3Transform t;
 	b3Vec3 h;
@@ -195,7 +230,7 @@ EMSCRIPTEN_KEEPALIVE int rd_add_capsule( rdWorld* w, const float* frame, const f
 {
 	if ( w == NULL )
 		return RD_ERR_STATE;
-	if ( w->bodyCount >= RD_MAX_BODIES )
+	if ( freeBodySlot( w ) < 0 )
 		return RD_ERR_FULL;
 	b3Transform t;
 	int err = readFrame( frame, &t );
@@ -224,13 +259,32 @@ EMSCRIPTEN_KEEPALIVE int rd_add_capsule( rdWorld* w, const float* frame, const f
 	return addBody( w, id );
 }
 
-// Destroys a body (and its joints); its index is never reused.
+// Destroys a body with its shapes and joints. Its slot is freed, and so are the slots of what went with it:
+// its joints, a pin on it (the pin's anchor is destroyed too) and the grab on it.
 EMSCRIPTEN_KEEPALIVE int rd_destroy_body( rdWorld* w, int body )
 {
 	if ( !bodyOk( w, body ) )
 		return RD_ERR_INDEX;
 	b3DestroyBody( w->bodies[body] );
 	w->bodyValid[body] = 0;
+	for ( int j = 0; j < w->jointCount; ++j )
+	{
+		if ( w->jointKind[j] != 0 && !b3Joint_IsValid( w->joints[j] ) )
+			w->jointKind[j] = 0;
+	}
+	for ( int p = 0; p < RD_MAX_PINS; ++p )
+	{
+		if ( w->pinValid[p] && !b3Joint_IsValid( w->pinJoint[p] ) )
+		{
+			b3DestroyBody( w->pinBody[p] );
+			w->pinValid[p] = 0;
+		}
+	}
+	if ( w->hasGrab && !b3Joint_IsValid( w->grabJoint ) )
+	{
+		b3DestroyBody( w->grabBody );
+		w->hasGrab = 0;
+	}
 	return 0;
 }
 
@@ -243,7 +297,7 @@ static int jointBase( rdWorld* w, int a, int b, const float* frames, b3JointDef*
 {
 	if ( w == NULL )
 		return RD_ERR_STATE;
-	if ( w->jointCount >= RD_MAX_JOINTS )
+	if ( freeJointSlot( w ) < 0 )
 		return RD_ERR_FULL;
 	if ( !bodyOk( w, a ) || !bodyOk( w, b ) || a == b )
 		return RD_ERR_INDEX;
@@ -262,11 +316,16 @@ static int jointBase( rdWorld* w, int a, int b, const float* frames, b3JointDef*
 	return 0;
 }
 
+// Records a created joint in a free slot (callers check freeJointSlot first, before creating it).
 static int addJoint( rdWorld* w, b3JointId id, int kind )
 {
-	w->joints[w->jointCount] = id;
-	w->jointKind[w->jointCount] = (unsigned char)kind;
-	return w->jointCount++;
+	int j = freeJointSlot( w );
+	w->joints[j] = id;
+	w->jointKind[j] = (unsigned char)kind;
+	w->jointCursor = j + 1;
+	if ( j >= w->jointCount )
+		w->jointCount = j + 1;
+	return j;
 }
 
 // Spherical joint: cone about frame A z, twist about frame B z; spring (off until rd_drive) toward a target
@@ -320,7 +379,7 @@ EMSCRIPTEN_KEEPALIVE int rd_disable_collision( rdWorld* w, int a, int b )
 {
 	if ( w == NULL )
 		return RD_ERR_STATE;
-	if ( w->jointCount >= RD_MAX_JOINTS )
+	if ( freeJointSlot( w ) < 0 )
 		return RD_ERR_FULL;
 	if ( !bodyOk( w, a ) || !bodyOk( w, b ) || a == b )
 		return RD_ERR_INDEX;
@@ -625,12 +684,19 @@ EMSCRIPTEN_KEEPALIVE void rd_release( rdWorld* w )
 }
 
 // Support pin: a kinematic anchor + motor joint (linear and angular springs with caps) to a body.
-// frame: 7 floats; params: linHertz, angHertz, damping, maxForce, maxTorque. Returns the pin slot.
+// frame: 7 floats; params: linHertz, angHertz, damping, maxForce, maxTorque. Returns the pin slot (freed by
+// rd_unpin, or with the pinned body).
 EMSCRIPTEN_KEEPALIVE int rd_pin( rdWorld* w, int body, const float* frame, const float* params )
 {
 	if ( w == NULL )
 		return RD_ERR_STATE;
-	if ( w->pinCount >= RD_MAX_PINS )
+	int slot = -1;
+	for ( int p = 0; p < RD_MAX_PINS && slot < 0; ++p )
+	{
+		if ( !w->pinValid[p] )
+			slot = p;
+	}
+	if ( slot < 0 )
 		return RD_ERR_FULL;
 	if ( !bodyOk( w, body ) )
 		return RD_ERR_INDEX;
@@ -650,7 +716,6 @@ EMSCRIPTEN_KEEPALIVE int rd_pin( rdWorld* w, int body, const float* frame, const
 	bd.position = t.p;
 	bd.rotation = t.q;
 	bd.enableSleep = false;
-	int slot = w->pinCount;
 	w->pinBody[slot] = b3CreateBody( w->id, &bd );
 	b3MotorJointDef jd = b3DefaultMotorJointDef();
 	jd.base.bodyIdA = w->pinBody[slot];
@@ -662,14 +727,25 @@ EMSCRIPTEN_KEEPALIVE int rd_pin( rdWorld* w, int body, const float* frame, const
 	jd.maxSpringForce = params[3];
 	jd.maxSpringTorque = params[4];
 	w->pinJoint[slot] = b3CreateMotorJoint( w->id, &jd );
-	w->pinCount++;
+	w->pinValid[slot] = 1;
 	return slot;
+}
+
+// Removes a pin (its anchor and joint); its slot is reused.
+EMSCRIPTEN_KEEPALIVE int rd_unpin( rdWorld* w, int pin )
+{
+	if ( w == NULL || pin < 0 || pin >= RD_MAX_PINS || !w->pinValid[pin] )
+		return RD_ERR_INDEX;
+	b3DestroyJoint( w->pinJoint[pin], true );
+	b3DestroyBody( w->pinBody[pin] );
+	w->pinValid[pin] = 0;
+	return 0;
 }
 
 // Moves a pin anchor (frame: 7 floats) over timeStep and sets its caps (0 disables the pin's springs).
 EMSCRIPTEN_KEEPALIVE int rd_pin_update( rdWorld* w, int pin, const float* frame, float timeStep, float maxForce, float maxTorque )
 {
-	if ( w == NULL || pin < 0 || pin >= w->pinCount )
+	if ( w == NULL || pin < 0 || pin >= RD_MAX_PINS || !w->pinValid[pin] )
 		return RD_ERR_INDEX;
 	b3Transform t;
 	int err = readFrame( frame, &t );
@@ -711,4 +787,255 @@ EMSCRIPTEN_KEEPALIVE int rd_raycast( rdWorld* w, const float* ray, float* out )
 	out[5] = r.normal.z;
 	out[6] = r.fraction;
 	return (int)tag - 1;
+}
+
+// ================================================================================================
+// Persistent scenes and rigid bodies (props, scene colliders). Section owned by the shared-scene work:
+// contiguous reservations, generic bodies with box/capsule/sphere/hull shapes, collision filters,
+// continuous collision (bullets) and sleep control/queries. Same boundary contract as above.
+// ================================================================================================
+
+#define RD_SHAPE_BOX 1
+#define RD_SHAPE_CAPSULE 2
+#define RD_SHAPE_SPHERE 3
+#define RD_SHAPE_HULL 4
+
+// Largest coordinate or size accepted for shapes and bodies (m): far beyond any scene, well inside float precision.
+#define RD_MAX_EXTENT 1.0e4f
+
+// Start of the first free run of n slots in a table of size cap whose slot i is free when free(i).
+static int freeRun( int cap, int n, const unsigned char* used )
+{
+	int run = 0;
+	for ( int i = 0; i < cap; ++i )
+	{
+		run = used[i] ? 0 : run + 1;
+		if ( run == n )
+			return i - n + 1;
+	}
+	return RD_ERR_FULL;
+}
+
+// Moves the body cursor to the first run of n free slots, so the next n bodies added get contiguous indices.
+// Returns the run's first index, or RD_ERR_FULL.
+EMSCRIPTEN_KEEPALIVE int rd_reserve_bodies( rdWorld* w, int n )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( n < 1 || n > RD_MAX_BODIES )
+		return RD_ERR_PARAM;
+	int first = freeRun( RD_MAX_BODIES, n, w->bodyValid );
+	if ( first >= 0 )
+		w->bodyCursor = first;
+	return first;
+}
+
+// The same for joints (a ragdoll's joints are driven as one contiguous range).
+EMSCRIPTEN_KEEPALIVE int rd_reserve_joints( rdWorld* w, int n )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( n < 1 || n > RD_MAX_JOINTS )
+		return RD_ERR_PARAM;
+	int first = freeRun( RD_MAX_JOINTS, n, w->jointKind );
+	if ( first >= 0 )
+		w->jointCursor = first;
+	return first;
+}
+
+static int withinExtent( const float* v, int n )
+{
+	for ( int i = 0; i < n; ++i )
+	{
+		if ( !( fabsf( v[i] ) <= RD_MAX_EXTENT ) )
+			return 0;
+	}
+	return 1;
+}
+
+// A body without shapes (add them with rd_add_shape). type: 0 static, 1 kinematic, 2 dynamic. frame: 7 floats.
+// params: linearDamping, angularDamping, gravityScale, sleepThreshold (m/s; <= 0 keeps Box3D's), bullet (continuous
+// collision against dynamic and kinematic bodies too; static ones always), enableSleep.
+EMSCRIPTEN_KEEPALIVE int rd_add_body( rdWorld* w, const float* frame, const float* params, int type )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( freeBodySlot( w ) < 0 )
+		return RD_ERR_FULL;
+	b3Transform t;
+	int err = readFrame( frame, &t );
+	if ( err != 0 )
+		return err;
+	if ( !allFinite( params, 6 ) )
+		return RD_ERR_NONFINITE;
+	if ( type < 0 || type > 2 || !withinExtent( frame, 3 ) || params[0] < 0.0f || params[1] < 0.0f || !( fabsf( params[2] ) <= 100.0f ) )
+		return RD_ERR_PARAM;
+	b3BodyDef bd = b3DefaultBodyDef();
+	bd.type = type == 0 ? b3_staticBody : type == 1 ? b3_kinematicBody : b3_dynamicBody;
+	bd.position = t.p;
+	bd.rotation = t.q;
+	bd.linearDamping = params[0];
+	bd.angularDamping = params[1];
+	bd.gravityScale = params[2];
+	if ( params[3] > 0.0f )
+		bd.sleepThreshold = params[3];
+	bd.isBullet = params[4] != 0.0f;
+	bd.enableSleep = params[5] != 0.0f;
+	return addBody( w, b3CreateBody( w->id, &bd ) );
+}
+
+// Adds a shape to a body. kind and geom (body-local):
+//   RD_SHAPE_BOX     10 floats: centre xyz, rotation xyzw, half extents xyz
+//   RD_SHAPE_CAPSULE  7 floats: c1 xyz, c2 xyz, radius
+//   RD_SHAPE_SPHERE   4 floats: centre xyz, radius
+//   RD_SHAPE_HULL     3 x count floats: points (4 <= count <= 1024; the convex hull of at most 32 vertices)
+// material: density (kg/m^3; > 0 on a dynamic body), friction, restitution (0..1), rollingResistance.
+// category, mask: collision filter bits. Returns 0 or an error (RD_ERR_PARAM for a degenerate hull).
+EMSCRIPTEN_KEEPALIVE int rd_add_shape( rdWorld* w, int body, int kind, const float* geom, int count, const float* material, int category, int mask )
+{
+	if ( !bodyOk( w, body ) )
+		return RD_ERR_INDEX;
+	if ( !allFinite( material, 4 ) )
+		return RD_ERR_NONFINITE;
+	float density = material[0], friction = material[1], restitution = material[2], rolling = material[3];
+	b3BodyId id = w->bodies[body];
+	if ( density < 0.0f || ( density == 0.0f && b3Body_GetType( id ) == b3_dynamicBody ) || !( density <= 1.0e5f ) || friction < 0.0f ||
+		 restitution < 0.0f || restitution > 1.0f || rolling < 0.0f )
+		return RD_ERR_PARAM;
+	b3ShapeDef sd = b3DefaultShapeDef();
+	sd.density = density;
+	sd.baseMaterial.friction = friction;
+	sd.baseMaterial.restitution = restitution;
+	sd.baseMaterial.rollingResistance = rolling;
+	sd.filter.categoryBits = (uint64_t)(uint32_t)category;
+	sd.filter.maskBits = (uint64_t)(uint32_t)mask;
+	b3ShapeId shape = b3_nullShapeId;
+	if ( kind == RD_SHAPE_BOX )
+	{
+		if ( count != 1 )
+			return RD_ERR_PARAM;
+		b3Transform t;
+		int err = readFrame( geom, &t );
+		if ( err == 0 && !allFinite( geom + 7, 3 ) )
+			err = RD_ERR_NONFINITE;
+		if ( err != 0 )
+			return err;
+		if ( !withinExtent( geom, 3 ) || !( geom[7] > 0.0f && geom[8] > 0.0f && geom[9] > 0.0f ) || !withinExtent( geom + 7, 3 ) )
+			return RD_ERR_PARAM;
+		b3BoxHull box = b3MakeTransformedBoxHull( geom[7], geom[8], geom[9], t );
+		shape = b3CreateHullShape( id, &sd, &box.base );
+	}
+	else if ( kind == RD_SHAPE_CAPSULE || kind == RD_SHAPE_SPHERE )
+	{
+		int n = kind == RD_SHAPE_CAPSULE ? 7 : 4;
+		if ( count != 1 )
+			return RD_ERR_PARAM;
+		if ( !allFinite( geom, n ) )
+			return RD_ERR_NONFINITE;
+		float radius = geom[n - 1];
+		if ( !withinExtent( geom, n ) || !( radius > 0.0f ) )
+			return RD_ERR_PARAM;
+		if ( kind == RD_SHAPE_CAPSULE )
+		{
+			b3Capsule cap = { { geom[0], geom[1], geom[2] }, { geom[3], geom[4], geom[5] }, radius };
+			shape = b3CreateCapsuleShape( id, &sd, &cap );
+		}
+		else
+		{
+			b3Sphere sphere = { { geom[0], geom[1], geom[2] }, radius };
+			shape = b3CreateSphereShape( id, &sd, &sphere );
+		}
+	}
+	else if ( kind == RD_SHAPE_HULL )
+	{
+		enum { MAX_POINTS = 1024 };
+		if ( count < 4 || count > MAX_POINTS )
+			return RD_ERR_PARAM;
+		if ( !allFinite( geom, 3 * count ) )
+			return RD_ERR_NONFINITE;
+		if ( !withinExtent( geom, 3 * count ) )
+			return RD_ERR_PARAM;
+		static b3Vec3 points[MAX_POINTS];
+		for ( int i = 0; i < count; ++i )
+			points[i] = ( b3Vec3 ){ geom[3 * i], geom[3 * i + 1], geom[3 * i + 2] };
+		// The world's hull database copies it; the temporary is freed here.
+		b3HullData* hull = b3CreateHull( points, count, 32 );
+		if ( hull == NULL )
+			return RD_ERR_PARAM;
+		shape = b3CreateHullShape( id, &sd, hull );
+		b3DestroyHull( hull );
+	}
+	else
+	{
+		return RD_ERR_PARAM;
+	}
+	return B3_IS_NULL( shape ) ? RD_ERR_STATE : 0;
+}
+
+// Collision filter of every shape of bodies [first, first + count). Validated first.
+EMSCRIPTEN_KEEPALIVE int rd_set_filter( rdWorld* w, int first, int count, int category, int mask )
+{
+	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+		return RD_ERR_INDEX;
+	for ( int i = first; i < first + count; ++i )
+	{
+		if ( !w->bodyValid[i] )
+			return RD_ERR_INDEX;
+	}
+	b3Filter filter = b3DefaultShapeDef().filter;
+	filter.categoryBits = (uint64_t)(uint32_t)category;
+	filter.maskBits = (uint64_t)(uint32_t)mask;
+	for ( int i = first; i < first + count; ++i )
+	{
+		b3ShapeId shapes[8];
+		int n = b3Body_GetShapes( w->bodies[i], shapes, 8 );
+		for ( int k = 0; k < n; ++k )
+			b3Shape_SetFilter( shapes[k], filter, true );
+	}
+	return 0;
+}
+
+// Whether bodies [first, first + count) may sleep (a body that may not keeps its island awake). Validated first.
+EMSCRIPTEN_KEEPALIVE int rd_set_sleep_enabled( rdWorld* w, int first, int count, int enabled )
+{
+	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+		return RD_ERR_INDEX;
+	for ( int i = first; i < first + count; ++i )
+	{
+		if ( !w->bodyValid[i] )
+			return RD_ERR_INDEX;
+	}
+	for ( int i = first; i < first + count; ++i )
+		b3Body_EnableSleep( w->bodies[i], enabled != 0 );
+	return 0;
+}
+
+// Wakes (awake != 0) or puts to sleep a body (and its island).
+EMSCRIPTEN_KEEPALIVE int rd_set_awake( rdWorld* w, int body, int awake )
+{
+	if ( !bodyOk( w, body ) )
+		return RD_ERR_INDEX;
+	b3Body_SetAwake( w->bodies[body], awake != 0 );
+	return 0;
+}
+
+// Awake state of bodies [first, first + count) into out (1 awake, 0 asleep or static, -1 free slot).
+// Returns the number awake.
+EMSCRIPTEN_KEEPALIVE int rd_awake_states( rdWorld* w, int first, int count, float* out )
+{
+	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+		return RD_ERR_INDEX;
+	int awake = 0;
+	for ( int i = 0; i < count; ++i )
+	{
+		if ( !w->bodyValid[first + i] )
+		{
+			out[i] = -1.0f;
+			continue;
+		}
+		int a = b3Body_IsAwake( w->bodies[first + i] ) ? 1 : 0;
+		out[i] = (float)a;
+		awake += a;
+	}
+	return awake;
 }

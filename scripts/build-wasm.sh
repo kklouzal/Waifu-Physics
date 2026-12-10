@@ -19,7 +19,9 @@ mkdir -p "$OUT"
 EXPORTS="_malloc,_free,_rd_world_create,_rd_world_destroy,_rd_add_static_box,_rd_add_capsule,_rd_destroy_body,_rd_body_mass,\
 _rd_add_spherical,_rd_add_revolute,_rd_disable_collision,_rd_drive,_rd_set_kinematic,_rd_set_bodies,_rd_track,\
 _rd_read,_rd_clamp_speeds,_rd_step,_rd_awake_body_count,_rd_grab,_rd_grab_move,_rd_grab_tune,_rd_grab_force,\
-_rd_release,_rd_pin,_rd_pin_update,_rd_raycast"
+_rd_release,_rd_pin,_rd_pin_update,_rd_raycast,_rd_unpin,\
+_rd_reserve_bodies,_rd_reserve_joints,_rd_add_body,_rd_add_shape,_rd_set_filter,_rd_set_sleep_enabled,_rd_set_awake,\
+_rd_awake_states"
 # -ffp-contract=off: upstream's determinism flag. gnu17: Box3D uses nanosleep (CMake's default C extensions).
 COMMON=(-O3 -std=gnu17 -ffp-contract=off -DNDEBUG -I"$B3/include" -I"$B3/src" -ffile-prefix-map="$ROOT"=.
   -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=16MB

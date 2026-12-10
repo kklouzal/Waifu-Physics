@@ -294,7 +294,7 @@ test("pose binding: reading the rest pose gives the body frames; writing them ba
   assert.ok(Math.abs(h.bones.get("hips")!.quaternion.angleTo(before[0]![1]) - 0.2) < 1e-3);
 });
 
-test("worlds are released: build-step-dispose cycles keep memory flat; full world and body tables are rejected, not reached", async () => {
+test("worlds are released: build-step-dispose cycles keep memory flat; full world and body tables are rejected, not reached; slots are reused", async () => {
   // A fresh engine: the table test below raises this engine's memory high-water mark.
   const e = await loadPhysicsEngine({ simd: () => wasm("box3d.simd.wasm"), scalar: () => wasm("box3d.scalar.wasm") });
   const { spec } = rig();
@@ -317,14 +317,14 @@ test("worlds are released: build-step-dispose cycles keep memory flat; full worl
   assert.equal(live.length, 128);
   assert.ok(rejected instanceof PhysicsInputError);
   for (const w of live) w.dispose();
-  // A world holds MAX_WORLD_BODIES bodies over its life: destroyed ones keep their index.
+  // Destroyed bodies free their slots: add-destroy cycles never fill the table; MAX_WORLD_BODIES live bodies do.
   const w = e.createWorld();
+  for (let i = 0; i < 3 * MAX_WORLD_BODIES; i++) w.destroyBody(w.addStaticBox([0, -0.5, 0, 0, 0, 0, 1], [1, 0.5, 1]));
   let added = 0;
   for (;;) {
     try {
-      const body = w.addStaticBox([0, -0.5, 0, 0, 0, 0, 1], [1, 0.5, 1]);
+      w.addStaticBox([0, -0.5, 0, 0, 0, 0, 1], [1, 0.5, 1]);
       added++;
-      w.destroyBody(body);
     } catch (error) {
       assert.ok(error instanceof PhysicsInputError && error.code === -1);
       break;

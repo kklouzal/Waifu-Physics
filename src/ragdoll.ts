@@ -11,7 +11,7 @@
  * - Joint stretch under a whole-body hang depends on the substep count (16 holds it to millimetres).
  */
 import * as THREE from "three";
-import { BODY_STATE_FLOATS, DRIVE_FLOATS, FRAME_FLOATS, type PhysicsWorld } from "./engine.js";
+import { BODY_STATE_FLOATS, DRIVE_FLOATS, FRAME_FLOATS, type CollisionFilter, type PhysicsWorld } from "./engine.js";
 import { overlappingPairs, segmentDistance, type BodyName, type RagdollSpec } from "./humanoid-ragdoll.js";
 
 export const GRAVITY = 9.81;
@@ -31,6 +31,8 @@ export interface RagdollOptions {
   distalFriction?: number;
   /** Joint friction as a share of the subtree's gravity moment. Default 0.05. */
   frictionShare?: number;
+  /** Collision filter of every body (default: the native ragdoll category, colliding with everything). */
+  filter?: CollisionFilter;
 }
 
 export interface GrabOptions {
@@ -93,6 +95,9 @@ export class Ragdoll {
     if (frames.length < n * FRAME_FLOATS) throw new Error("ragdoll: initial frames too short");
     this.n = n;
     const distal = options.distalFriction ?? 0.7;
+    // Contiguous indices for the batch calls (a world that replaced bodies has free slots scattered).
+    world.reserveBodies(n);
+    world.reserveJoints(spec.joints.length);
     let first = -1;
     spec.bodies.forEach((b, i) => {
       const r = b.radius * scale;
@@ -114,6 +119,9 @@ export class Ragdoll {
       else if (id !== first + i) throw new Error("ragdoll: body indices are not contiguous");
     });
     this.first = first;
+    // Never asleep: the drives, grab and pins act every step (a shared world lets props and chains sleep).
+    world.setSleepEnabled(first, n, false);
+    if (options.filter) world.setFilter(first, n, options.filter);
     this.kinematic = new Uint8Array(n).fill(options.kinematic === false ? 0 : 1);
     // From the shares (the engine reports 0 for kinematic bodies); the densities above give the same.
     this.masses = Float32Array.from(spec.bodies, (b) => b.massShare * massKg);
@@ -165,6 +173,18 @@ export class Ragdoll {
     this.drives = new Float32Array(spec.joints.length * DRIVE_FLOATS);
     this.speedLimits = new Float32Array(2 * n);
     this.read();
+  }
+
+  /**
+   * Removes the ragdoll from its world: its bodies, and with them its joints, filters, support pin and a
+   * grab on it (the world frees their slots). The world stays; this object must not be used again.
+   */
+  dispose(): void {
+    if (this.world.disposed) return;
+    for (let i = 0; i < this.n; i++) this.world.destroyBody(this.first + i);
+    this.grabbed = -1;
+    this.grabRamp = null;
+    this.supportPin = -1;
   }
 
   /** Metres per root unit. */
