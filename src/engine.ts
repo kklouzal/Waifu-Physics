@@ -40,7 +40,7 @@ export const DRIVE_FLOATS = 6;
 
 const SCRATCH_FLOATS = 4096;
 
-export type WasmSource = BufferSource | Response | PromiseLike<Response>;
+export type WasmSource = BufferSource | Response | PromiseLike<Response | BufferSource>;
 
 export interface LoadPhysicsEngineOptions {
   /** The SIMD module bytes or response (preferred when the runtime supports wasm SIMD). */
