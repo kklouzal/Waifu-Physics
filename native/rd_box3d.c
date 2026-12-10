@@ -1454,8 +1454,9 @@ EMSCRIPTEN_KEEPALIVE int rd_sphere_query( rdWorld* w, int count, const float* sp
 // inside a link, with the link's axis inside it: pushing it out at contact speed flings the chain. The world's
 // pre-solve callback (installed by the first chain set) disables such contacts for the step: a link shape's contact
 // is skipped while its anchor lies inside the other shape or within RD_CHAIN_ANCHOR_SLOP of its surface, or (other
-// shape a capsule or sphere) while the link's core segment is inside it. The link then passes through and is
-// pushed out once shallow; other contacts are resolved as usual. Static shapes keep Box3D's continuous collision.
+// shape a capsule or sphere) while the link's core segment is inside it and the two move at a tunnelling speed
+// relative to each other (RD_CHAIN_TUNNEL_SPEED). The link then passes through and is pushed out once shallow or
+// slow; other contacts are resolved as usual. Static shapes keep Box3D's continuous collision.
 // ================================================================================================
 
 #define RD_CHAIN_IO_FLOATS 13
@@ -1574,8 +1575,13 @@ static bool chainRoundShape( b3ShapeId shape, b3Vec3* a, b3Vec3* b, float* radiu
 	return true;
 }
 
-// Whether link shape `link` (pre-solve enabled: a chain link) may keep its contact with `other` this step.
-static bool chainContactResolvable( b3ShapeId link, b3ShapeId other )
+// A link and a shape whose contact points move apart or together faster than this (m/s) can tunnel in one step: Box3D
+// keeps contacts from 2 cm apart (its speculative distance), 1.2 m/s at 60 Hz. A deep overlap at lower relative speed
+// is a settled one (a skirt panel slid under a seated thigh) and is resolved.
+#define RD_CHAIN_TUNNEL_SPEED 1.0f
+
+// Whether link shape `link` (pre-solve enabled: a chain link) may keep its contact with `other` at `point` this step.
+static bool chainContactResolvable( b3ShapeId link, b3ShapeId other, b3Pos point )
 {
 	const rdChainRef* ref = (const rdChainRef*)b3Shape_GetUserData( link );
 	if ( ref == NULL )
@@ -1589,21 +1595,23 @@ static bool chainContactResolvable( b3ShapeId link, b3ShapeId other )
 		return false;
 	b3Vec3 la, lb, oa, ob;
 	float lr, or;
-	if ( chainRoundShape( link, &la, &lb, &lr ) && chainRoundShape( other, &oa, &ob, &or ) )
-		return chainSegmentDistance( la, lb, oa, ob ) >= or;
+	if ( chainRoundShape( link, &la, &lb, &lr ) && chainRoundShape( other, &oa, &ob, &or ) && chainSegmentDistance( la, lb, oa, ob ) < or )
+	{
+		b3Vec3 rel = b3Sub( b3Body_GetWorldPointVelocity( b3Shape_GetBody( other ), point ), b3Body_GetWorldPointVelocity( c->bodies[i], point ) );
+		return b3Length( rel ) < RD_CHAIN_TUNNEL_SPEED;
+	}
 	return true;
 }
 
 static bool chainPreSolve( b3ShapeId shapeA, b3ShapeId shapeB, b3Pos point, b3Vec3 normal, void* context )
 {
-	(void)point;
 	(void)normal;
 	(void)context;
 	// Only chain link shapes enable pre-solve events; links never collide with links.
 	if ( b3Shape_ArePreSolveEventsEnabled( shapeA ) )
-		return chainContactResolvable( shapeA, shapeB );
+		return chainContactResolvable( shapeA, shapeB, point );
 	if ( b3Shape_ArePreSolveEventsEnabled( shapeB ) )
-		return chainContactResolvable( shapeB, shapeA );
+		return chainContactResolvable( shapeB, shapeA, point );
 	return true;
 }
 
