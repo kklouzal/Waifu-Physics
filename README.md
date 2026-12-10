@@ -68,6 +68,27 @@ Shared scenes (one persistent world for a ragdoll, props and anything else):
   an index it destroyed. `reserveBodies(n)` / `reserveJoints(n)` make the next n additions contiguous (a
   `Ragdoll` does this); `Ragdoll.dispose()` removes a ragdoll from a world that stays.
 
+### Secondary-motion chains
+
+`ChainRig` turns bone chains (hair strands, skirt panels, tails, ears, ribbons) into Box3D articulated chains in a
+world: one dynamic capsule per bone, joined to its parent by a spherical joint (cone and twist limits) with a
+spring toward the bone's rest rotation; each chain hangs from a kinematic anchor that follows its parent bone with
+velocity, and kinematic capsule colliders follow body bones. Per frame: `sample(dt)` reads the driver bones once,
+`preStep(dt)` / `postStep()` wrap each world step (drivers interpolated by time between samples; all local rotations
+read in one call), `write(alpha)` sets the bones' local rotations interpolated between the last two steps.
+
+- Drives from physical quantities (`ChainLinkParams`): stiffness is the larger of a sag limit (the static droop of a
+  joint holding its subtree horizontal under true gravity) and a natural frequency of the subtree's swing; damping
+  is a ratio of that swing's critical damping. The engine hertz and damping ratio are derived with Box3D's
+  effective rotational mass of the joint (springs are normalised to the two bodies they join), capped at
+  `maxHertz` (a quarter of the substep rate keeps stiff short chains stable).
+- `setFeel({ stiffness, damping, gravity })` re-tunes live; `gravity` blends each link's own gravity scale toward 1
+  and makes frequency-stiffened links hold their sag limit by the same share.
+- `ChainSet` is the native table behind it (any size: its own body tables and I/O buffer, two boundary crossings
+  per step); `ignore(link, body)` filters a link against a body of the world's table (a body capsule it rests in).
+- `setWorldSubSteps(world, n)` changes the solver substeps of later steps (a persistent world can step chains and
+  kinematic bodies with fewer substeps than an articulated ragdoll needs).
+
 ## Engine notes
 
 - Box3D springs (joint drives, the motor-joint grab, the support pin) are soft constraints normalised to the
