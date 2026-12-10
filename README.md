@@ -68,6 +68,17 @@ Shared scenes (one persistent world for a ragdoll, props and anything else):
   an index it destroyed. `reserveBodies(n)` / `reserveJoints(n)` make the next n additions contiguous (a
   `Ragdoll` does this); `Ragdoll.dispose()` removes a ragdoll from a world that stays.
 
+Sphere queries (keeping many points out of a world, e.g. spring-bone tails of hair and skirts):
+
+- `SphereQueryBatch(capacity, maxEntries)`: stage spheres with `add(x, y, z, hitRadius, reach, ignoreMask)`, then
+  `run(world, { categoryBits, maskBits, ignoreFirst })` crosses the boundary once for the whole batch (one
+  broad-phase query over its union). Per sphere it reports the closest shapes within `reach`: spheres, capsules
+  and boxes as references into a shape table, and other convex hulls as a fixed separating plane. The ignore
+  mask skips up to 24 bodies from `ignoreFirst` (a ragdoll's capsules a chain is rooted in).
+- `shapePlane(shape, x, y, z, out, from?)` gives the exact separating plane of a table shape at any point (the
+  signed distance included), cheaply and as often as a solver needs it; for a point inside a box, the face it
+  entered through when `from` (a point known to be outside) is given, so thin boards are not tunnelled.
+
 ## Engine notes
 
 - Box3D springs (joint drives, the motor-joint grab, the support pin) are soft constraints normalised to the
@@ -85,7 +96,8 @@ Box3D's release build does not check its input: a NaN hangs the solver and a non
 bounds. The shim therefore validates every value it receives: non-finite numbers, quaternions further than
 1e-2 from unit length (nearer ones are normalised), non-positive sizes and invalid indices are rejected
 before anything changes, and the binding throws `PhysicsInputError`. Batch calls (`track`, `drive`, `read`,
-`setBodies`, `clampSpeeds`) cross the boundary once per frame through a scratch region allocated once.
+`setBodies`, `clampSpeeds`) cross the boundary once per frame through a scratch region allocated once;
+`SphereQueryBatch` allocates its own regions once and reuses them.
 
 Each world owns its Box3D memory until `dispose()`. Box3D holds at most 128 live worlds; `createWorld` throws
 `PhysicsInputError` when that table is full rather than returning an unusable world. WASM memory grows to its
