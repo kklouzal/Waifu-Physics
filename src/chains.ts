@@ -13,8 +13,8 @@ import { BODY_STATE_FLOATS, FRAME_FLOATS, PhysicsInputError, type PhysicsEngine,
 
 /** Floats per body in the set's I/O buffer (a full body state). */
 export const CHAIN_IO_FLOATS = 13;
-/** Floats per link in a tune: spring hertz, spring damping ratio, linear damping, angular damping. */
-export const DRIVE_TUNE_FLOATS = 4;
+/** Floats per link in a tune: spring hertz, spring damping ratio, linear damping, angular damping, gravity scale. */
+export const DRIVE_TUNE_FLOATS = 5;
 /** Floats per link in a local-rotation read: x y z w and an awake flag. */
 export const LOCAL_FLOATS = 5;
 
@@ -94,6 +94,7 @@ export class ChainSet {
     if (!set) throw new PhysicsInputError("chains create", -5);
     this.handle = set;
     this.io = engine.call("rd_chains_io", set);
+    // The native buffer has at least 4 slots (a link definition spans them); the mirror matches it.
     this.stage = new Float32Array(Math.max(4, capacity) * CHAIN_IO_FLOATS);
   }
 
@@ -195,9 +196,14 @@ export class ChainSet {
     return this.check("chains addPair", e.call("rd_chains_add_pair", this.handle, p.a, p.b));
   }
 
+  /** Disables collision between link `link` and body `body` of the world's own table (uses a pair slot). */
+  ignore(link: number, body: number): number {
+    return this.check("chains ignore", this.live().call("rd_chains_ignore", this.handle, link, body));
+  }
+
   /**
    * Drives of links [first, first + count): `drives` holds DRIVE_TUNE_FLOATS per link (spring hertz, spring
-   * damping ratio, linear damping, angular damping).
+   * damping ratio, linear damping, angular damping, gravity scale).
    */
   tune(first: number, count: number, drives: Float32Array): void {
     const e = this.live();
@@ -226,6 +232,25 @@ export class ChainSet {
     this.stage.set(states.subarray(0, count * BODY_STATE_FLOATS), first * CHAIN_IO_FLOATS);
     this.push(first, count);
     this.check("chains set", e.call("rd_chains_set", this.handle, first, count));
+  }
+
+  /**
+   * Holds links [first, first + count) (whole chains, parents first): each keeps its rotation relative to its parent,
+   * stops simulating (its island sleeps) and is carried rigidly by follow(). False (not held) while a link touches a
+   * body that can move.
+   */
+  hold(first: number, count: number): boolean {
+    return this.check("chains hold", this.live().call("rd_chains_hold", this.handle, first, count)) === 0;
+  }
+
+  /** Carries held links with their parents (call after track); returns how many the engine woke (released). */
+  follow(): number {
+    return this.check("chains follow", this.live().call("rd_chains_follow", this.handle));
+  }
+
+  /** Releases held links [first, first + count) with their parent's rigid-body velocity. */
+  release(first: number, count: number): void {
+    this.check("chains release", this.live().call("rd_chains_release", this.handle, first, count));
   }
 
   /** World states (BODY_STATE_FLOATS each) of bodies [first, first + count). */

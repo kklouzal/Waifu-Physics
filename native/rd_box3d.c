@@ -1297,6 +1297,7 @@ EMSCRIPTEN_KEEPALIVE int rd_sphere_planes( rdWorld* w, int count, const float* s
 // ================================================================================================
 
 #define RD_CHAIN_IO_FLOATS 13
+#define RD_CHAIN_IO_MIN_SLOTS 4
 
 typedef struct rdChains
 {
@@ -1309,6 +1310,11 @@ typedef struct rdChains
 	b3JointId* joints;
 	float* force;
 	int forceCount;
+	// Held links (rd_chains_hold): joint anchor in the parent (3 per body) and the frozen rotation relative to the
+	// parent (4 per body); held[i] != 0 while link i is held.
+	float* anchor;
+	float* frozen;
+	unsigned char* held;
 	int pairCapacity;
 	int pairCount;
 	b3JointId* pairs;
@@ -1337,15 +1343,22 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 	c->parent = calloc( (size_t)capacity, sizeof( int ) );
 	c->joints = calloc( (size_t)capacity, sizeof( b3JointId ) );
 	c->force = calloc( (size_t)capacity * 3, sizeof( float ) );
+	c->anchor = calloc( (size_t)capacity * 3, sizeof( float ) );
+	c->frozen = calloc( (size_t)capacity * 4, sizeof( float ) );
+	c->held = calloc( (size_t)capacity, 1 );
 	c->pairs = calloc( (size_t)( pairCapacity > 0 ? pairCapacity : 1 ), sizeof( b3JointId ) );
-	c->io = calloc( (size_t)capacity * RD_CHAIN_IO_FLOATS, sizeof( float ) );
-	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io )
+	// At least RD_CHAIN_IO_MIN_SLOTS slots: rd_chains_add_link reads its definition from the first four.
+	c->io = calloc( (size_t)( capacity > RD_CHAIN_IO_MIN_SLOTS ? capacity : RD_CHAIN_IO_MIN_SLOTS ) * RD_CHAIN_IO_FLOATS, sizeof( float ) );
+	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->anchor || !c->frozen || !c->held || !c->pairs || !c->io )
 	{
 		free( c->bodies );
 		free( c->isLink );
 		free( c->parent );
 		free( c->joints );
 		free( c->force );
+		free( c->anchor );
+		free( c->frozen );
+		free( c->held );
 		free( c->pairs );
 		free( c->io );
 		free( c );
@@ -1354,7 +1367,7 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 	return c;
 }
 
-// The set's I/O buffer: capacity * 13 floats. Every rd_chains_* call that takes or returns per-body data
+// The set's I/O buffer: max(capacity, 4) * 13 floats. Every rd_chains_* call that takes or returns per-body data
 // uses it, at body index * 13 (frames: 7 floats, states: 13, local rotations: 4, drives: 2).
 EMSCRIPTEN_KEEPALIVE float* rd_chains_io( rdChains* c )
 {
@@ -1374,6 +1387,9 @@ EMSCRIPTEN_KEEPALIVE void rd_chains_destroy( rdChains* c, int destroyBodies )
 	free( c->parent );
 	free( c->joints );
 	free( c->force );
+	free( c->anchor );
+	free( c->frozen );
+	free( c->held );
 	free( c->pairs );
 	free( c->io );
 	free( c );
@@ -1487,6 +1503,9 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 	c->isLink[i] = 1;
 	c->parent[i] = parent;
 	c->joints[i] = b3CreateSphericalJoint( c->world->id, &jd );
+	c->anchor[3 * i] = fa.p.x;
+	c->anchor[3 * i + 1] = fa.p.y;
+	c->anchor[3 * i + 2] = fa.p.z;
 	c->force[3 * i] = io[38];
 	c->force[3 * i + 1] = io[39];
 	c->force[3 * i + 2] = io[40];
@@ -1545,7 +1564,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_ignore( rdChains* c, int link, int body )
 }
 
 // Drives of links [first, first + count): io[13 i ..] spring hertz, spring damping ratio, linear damping, angular
-// damping (1/s). Validated first.
+// damping (1/s), gravity scale. Validated first.
 EMSCRIPTEN_KEEPALIVE int rd_chains_tune( rdChains* c, int first, int count )
 {
 	if ( !chainOk( c, first, count ) )
@@ -1555,7 +1574,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_tune( rdChains* c, int first, int count )
 		const float* d = c->io + RD_CHAIN_IO_FLOATS * i;
 		if ( !c->isLink[i] )
 			return RD_ERR_INDEX;
-		if ( !allFinite( d, 4 ) )
+		if ( !allFinite( d, 5 ) )
 			return RD_ERR_NONFINITE;
 		if ( d[0] < 0.0f || d[1] < 0.0f || d[2] < 0.0f || d[3] < 0.0f )
 			return RD_ERR_PARAM;
@@ -1568,6 +1587,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_tune( rdChains* c, int first, int count )
 		b3SphericalJoint_SetSpringDampingRatio( c->joints[i], d[1] );
 		b3Body_SetLinearDamping( c->bodies[i], d[2] );
 		b3Body_SetAngularDamping( c->bodies[i], d[3] );
+		b3Body_SetGravityScale( c->bodies[i], d[4] );
 	}
 	return 0;
 }
@@ -1601,9 +1621,118 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_track( rdChains* c, int first, int count, flo
 		for ( int i = 0; i < c->count; ++i )
 		{
 			const float* f = c->force + 3 * i;
-			if ( f[0] != 0.0f || f[1] != 0.0f || f[2] != 0.0f )
+			if ( !c->held[i] && ( f[0] != 0.0f || f[1] != 0.0f || f[2] != 0.0f ) )
 				b3Body_ApplyForceToCenter( c->bodies[i], ( b3Vec3 ){ f[0], f[1], f[2] }, false );
 		}
+	}
+	return 0;
+}
+
+// The pose a held link rides at: its parent's target pose (drivers: where they are being moved to) times the
+// frozen relative rotation, at the joint anchor.
+static b3WorldTransform heldPose( rdChains* c, int i, const b3WorldTransform* parentPose )
+{
+	const float* a = c->anchor + 3 * i;
+	const float* f = c->frozen + 4 * i;
+	b3Quat local = { { f[0], f[1], f[2] }, f[3] };
+	b3WorldTransform t;
+	t.p = b3Add( parentPose->p, b3RotateVector( parentPose->q, ( b3Vec3 ){ a[0], a[1], a[2] } ) );
+	t.q = b3NormalizeQuat( b3MulQuat( parentPose->q, local ) );
+	return t;
+}
+
+// True when body touches a body that is not static (something that can move into it while it sleeps).
+static int touchesMoving( b3BodyId body )
+{
+	b3ContactData data[8];
+	int n = b3Body_GetContactData( body, data, 8 );
+	for ( int k = 0; k < n; ++k )
+	{
+		b3BodyId a = b3Shape_GetBody( data[k].shapeIdA );
+		b3BodyId b = b3Shape_GetBody( data[k].shapeIdB );
+		b3BodyId other = B3_ID_EQUALS( a, body ) ? b : a;
+		if ( b3Body_GetType( other ) != b3_staticBody )
+			return 1;
+	}
+	// More touching contacts than read: assume one moves.
+	return b3Body_GetContactCapacity( body ) > 8 && n == 8;
+}
+
+// Holds links [first, first + count) (whole chains, parent first): each keeps its current rotation relative to
+// its parent and is put to sleep (its island stops simulating); rd_chains_follow then carries it rigidly with its
+// parent. A link the engine wakes (something touched it) is released by rd_chains_follow. A chain touching a body
+// that can move (her capsules, a prop, a kinematic collider) is not held (it could be pushed into while asleep):
+// returns 1 then, 0 when held.
+EMSCRIPTEN_KEEPALIVE int rd_chains_hold( rdChains* c, int first, int count )
+{
+	if ( !chainOk( c, first, count ) )
+		return RD_ERR_INDEX;
+	for ( int i = first; i < first + count; ++i )
+	{
+		if ( !c->isLink[i] )
+			return RD_ERR_INDEX;
+	}
+	for ( int i = first; i < first + count; ++i )
+	{
+		if ( touchesMoving( c->bodies[i] ) )
+			return 1;
+	}
+	for ( int i = first; i < first + count; ++i )
+	{
+		b3Quat qp = b3Body_GetRotation( c->bodies[c->parent[i]] );
+		b3Quat r = b3MulQuat( b3Conjugate( qp ), b3Body_GetRotation( c->bodies[i] ) );
+		float* f = c->frozen + 4 * i;
+		f[0] = r.v.x;
+		f[1] = r.v.y;
+		f[2] = r.v.z;
+		f[3] = r.s;
+		c->held[i] = 1;
+	}
+	for ( int i = first; i < first + count; ++i )
+		b3Body_SetAwake( c->bodies[i], false );
+	return 0;
+}
+
+// Carries held links with their parents (after rd_chains_track: drivers at their targets), without waking them,
+// and releases held links the engine woke. Returns the number released this call.
+EMSCRIPTEN_KEEPALIVE int rd_chains_follow( rdChains* c )
+{
+	if ( c == NULL )
+		return RD_ERR_STATE;
+	int released = 0;
+	for ( int i = 0; i < c->count; ++i )
+	{
+		if ( !c->held[i] )
+			continue;
+		if ( b3Body_IsAwake( c->bodies[i] ) )
+		{
+			c->held[i] = 0;
+			released++;
+			continue;
+		}
+		b3WorldTransform parent = b3Body_GetTransform( c->bodies[c->parent[i]] );
+		b3WorldTransform t = heldPose( c, i, &parent );
+		b3Body_SetTransform( c->bodies[i], t.p, t.q );
+	}
+	return released;
+}
+
+// Releases held links [first, first + count): they wake with their parent's rigid-body velocity at their position
+// (no kick), and simulate again.
+EMSCRIPTEN_KEEPALIVE int rd_chains_release( rdChains* c, int first, int count )
+{
+	if ( !chainOk( c, first, count ) )
+		return RD_ERR_INDEX;
+	for ( int i = first; i < first + count; ++i )
+	{
+		if ( !c->isLink[i] || !c->held[i] )
+			continue;
+		c->held[i] = 0;
+		b3BodyId parent = c->bodies[c->parent[i]];
+		b3Pos centre = b3Body_GetWorldPoint( c->bodies[i], b3Body_GetMassData( c->bodies[i] ).center );
+		b3Body_SetAwake( c->bodies[i], true );
+		b3Body_SetLinearVelocity( c->bodies[i], b3Body_GetWorldPointVelocity( parent, centre ) );
+		b3Body_SetAngularVelocity( c->bodies[i], b3Body_GetAngularVelocity( parent ) );
 	}
 	return 0;
 }
@@ -1669,7 +1798,8 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_read( rdChains* c, int first, int count )
 }
 
 // The pose write-back: for links [first, first + count), io[13 i .. +4) = rotation relative to the parent body
-// (conj(q_parent) q_link, x y z w, positive w), and io[13 i + 4] = 1 when the link is awake, else 0. Returns the
+// (conj(q_parent) q_link, x y z w, positive w; a held link's frozen rotation), and io[13 i + 4] = 1 when the link
+// is awake, else 0. Returns the
 // number of awake links.
 EMSCRIPTEN_KEEPALIVE int rd_chains_read_local( rdChains* c, int first, int count )
 {
@@ -1686,9 +1816,17 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_read_local( rdChains* c, int first, int count
 			o[4] = 0.0f;
 			continue;
 		}
-		b3Quat qp = b3Body_GetRotation( c->bodies[c->parent[i]] );
-		b3Quat q = b3Body_GetRotation( c->bodies[i] );
-		b3Quat r = b3MulQuat( b3Conjugate( qp ), q );
+		b3Quat r;
+		if ( c->held[i] )
+		{
+			const float* f = c->frozen + 4 * i;
+			r = ( b3Quat ){ { f[0], f[1], f[2] }, f[3] };
+		}
+		else
+		{
+			b3Quat qp = b3Body_GetRotation( c->bodies[c->parent[i]] );
+			r = b3MulQuat( b3Conjugate( qp ), b3Body_GetRotation( c->bodies[i] ) );
+		}
 		if ( r.s < 0.0f )
 			r = b3NegateQuat( r );
 		o[0] = r.v.x;
@@ -1709,5 +1847,22 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_masses( rdChains* c, int first, int count )
 		return RD_ERR_INDEX;
 	for ( int i = first; i < first + count; ++i )
 		c->io[RD_CHAIN_IO_FLOATS * i] = c->isLink[i] ? b3Body_GetMass( c->bodies[i] ) : 0.0f;
+	return 0;
+}
+
+// ================================================================================================
+// World substeps (springbox): the solver substep count of the following steps. A persistent scene steps with
+// fewer substeps while only light, well-conditioned bodies move (chains, kinematic capsules) and with more
+// while an articulated ragdoll hangs or tumbles (its joint stretch needs them).
+// ================================================================================================
+
+// subSteps 1..64. Joint constraint softness is clamped by Box3D per step to a quarter of the substep rate.
+EMSCRIPTEN_KEEPALIVE int rd_world_set_substeps( rdWorld* w, int subSteps )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( subSteps < 1 || subSteps > 64 )
+		return RD_ERR_PARAM;
+	w->subSteps = subSteps;
 	return 0;
 }

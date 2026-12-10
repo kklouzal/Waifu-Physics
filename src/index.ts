@@ -53,6 +53,8 @@ export {
   type ChainFeel,
   type ChainLinkParams,
   type ChainMetrics,
+  type ChainMetricsWorld,
   type ChainPairDef,
   type ChainRigOptions
 } from "./chain-rig.js";
+export { setWorldSubSteps } from "./substeps.js";
