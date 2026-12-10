@@ -42,6 +42,8 @@ const m1 = new THREE.Matrix4();
 
 export class PoseBinding {
   private readonly items: Item[] = [];
+  /** Rest offset of every mapped bone (key and folded) in its body's frame. */
+  private readonly rest: ReadonlyMap<THREE.Object3D, { body: number; oq: THREE.Quaternion; op: THREE.Vector3 }>;
   /** Key bone (and its inverse rest offset) per body, for readFrames. */
   private readonly keys: Array<{ bone: THREE.Object3D; oqInv: THREE.Quaternion }>;
   private readonly worldQ: THREE.Quaternion[];
@@ -69,6 +71,7 @@ export class PoseBinding {
       }
       return { bone, oqInv: mapped.get(bone)!.oq.clone().invert() };
     });
+    this.rest = mapped;
     const hips = bones.get(spec.bodies[0]!.bone)!;
     // The mapped chain plus the unmapped nodes between mapped bones, parent-first.
     const nodes = new Set<THREE.Object3D>();
@@ -95,6 +98,16 @@ export class PoseBinding {
     }
     this.worldQ = this.items.map(() => new THREE.Quaternion());
     this.worldP = this.items.map(() => new THREE.Vector3());
+  }
+
+  /**
+   * The rest offset of a mapped bone (a body's key bone or a bone folded into it) in its body's frame: the body
+   * index, the bone's rotation and its origin (body-local, root units). Null for other bones. A shape fitted in the
+   * body frame rides on a folded bone through it (a head shape on the head bone rather than the neck).
+   */
+  restOffset(bone: THREE.Object3D): { body: number; quaternion: THREE.Quaternion; position: THREE.Vector3 } | null {
+    const r = this.rest.get(bone);
+    return r ? { body: r.body, quaternion: r.oq.clone(), position: r.op.clone() } : null;
   }
 
   /** Number of bones written (mapped and in-between). */

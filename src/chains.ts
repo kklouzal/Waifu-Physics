@@ -204,6 +204,11 @@ export class ChainSet {
     return this.check("chains addPair", e.call("rd_chains_add_pair", this.handle, p.a, p.b));
   }
 
+  /** Disables collision between link `link` and body `other` of this set, e.g. a collider driver (uses a pair slot). */
+  ignoreOwn(link: number, other: number): number {
+    return this.check("chains ignoreOwn", this.live().call("rd_chains_ignore_own", this.handle, link, other));
+  }
+
   /** Disables collision between link `link` and body `body` of the world's own table (uses a pair slot). */
   ignore(link: number, body: number): number {
     return this.check("chains ignore", this.live().call("rd_chains_ignore", this.handle, link, body));

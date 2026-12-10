@@ -77,6 +77,8 @@ export interface ChainLinkParams {
   mask: number;
   /** Bodies of the world's own table this link must not collide with (filter joints), or none. */
   ignore?: readonly number[];
+  /** Colliders of the rig (indices into its `colliders`) this link must not collide with (filter joints), or none. */
+  ignoreColliders?: readonly number[];
 }
 
 export interface ChainDef {
@@ -251,6 +253,9 @@ export class ChainRig {
   private readonly links: LinkRec[] = [];
   private readonly drivers: DriverRec[] = [];
   private readonly firstLink: number;
+  /** Driver index of the first collider, and the collider count. */
+  private readonly firstCollider: number;
+  private readonly colliderCount: number;
   private readonly prevDriver: Float32Array;
   private readonly curDriver: Float32Array;
   private readonly stepDriver: Float32Array;
@@ -294,9 +299,11 @@ export class ChainRig {
         this.drivers.push({ bone: chain.parent, c1: null, c2: null, radius: 0, category: 0 });
       }
     }
+    this.firstCollider = this.drivers.length;
+    this.colliderCount = colliders.length;
     for (const c of colliders) this.drivers.push({ bone: c.bone, c1: c.c1, c2: c.c2, radius: c.radius, category: c.category });
     const linkCount = chains.reduce((n, c) => n + c.bones.length, 0);
-    const ignores = chains.reduce((n, c) => n + c.links.reduce((m, l) => m + (l.ignore?.length ?? 0), 0), 0);
+    const ignores = chains.reduce((n, c) => n + c.links.reduce((m, l) => m + (l.ignore?.length ?? 0) + (l.ignoreColliders?.length ?? 0), 0), 0);
     this.set = new ChainSet(world, this.drivers.length + linkCount, pairs.length + ignores);
     const frame = new Float32Array(FRAME_FLOATS);
     try {
@@ -441,6 +448,10 @@ export class ChainRig {
         gravityScale: p.gravityScale
       });
       for (const other of p.ignore ?? []) this.set.ignore(body, other);
+      for (const collider of p.ignoreColliders ?? []) {
+        if (!(collider >= 0 && collider < this.colliderCount)) throw new Error(`chain rig: ${bone.name} ignores collider ${collider} of ${this.colliderCount}`);
+        this.set.ignoreOwn(body, this.firstCollider + collider);
+      }
       parentBody = body;
     }
   }

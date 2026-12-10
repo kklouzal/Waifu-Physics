@@ -109,6 +109,8 @@ read in one call), `write(alpha)` sets the bones' local rotations interpolated b
 - `preStep(dt, extrapolate)`: steps that run before the frame's sample (a grab stepping at its own stage)
   continue the last sampled motion to the step's time instead of holding the sample, so frames of 0 or 2 steps
   do not stop and then jump the anchors.
+- Colliders that follow bones can be excluded per link (`ChainLinkParams.ignoreColliders`, filter pairs inside the
+  set): a body collider the link rests in at its rest pose.
 - `metrics()` reports stretch, relative angular and tail speed, penetration and deviation; `worldProfile(world)`
   gives Box3D's own breakdown of the last step.
 

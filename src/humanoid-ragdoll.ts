@@ -196,6 +196,11 @@ function pct(values: readonly number[], p: number): number {
   return s[Math.min(s.length - 1, Math.max(0, Math.round(p * (s.length - 1))))]!;
 }
 
+/** The middle of the robust extent of `values` (between the p and 1 - p quantiles). */
+function mid(values: readonly number[], p: number): number {
+  return (pct(values, p) + pct(values, 1 - p)) / 2;
+}
+
 function frameQuat(z: THREE.Vector3, xHint: THREE.Vector3): THREE.Quaternion {
   const x = xHint.clone().addScaledVector(z, -xHint.dot(z));
   if (x.lengthSq() < 1e-6) x.set(1, 0, 0).addScaledVector(z, -z.x);
@@ -306,7 +311,9 @@ export function buildRagdollSpec(
       const depth = pct(fwd, 0.9) - pct(fwd, 0.1);
       radius = THREE.MathUtils.clamp(0.45 * depth, 0.05 * s16, 0.2 * s16);
       const half = Math.max(halfW - radius, 0.01 * s16);
-      const centre = L.clone().multiplyScalar(pct(lat, 0.5)).addScaledVector(F, pct(fwd, 0.5));
+      // Centred on the middle of the robust extents, not the medians (dense front vertices of a bust or a face pull
+      // a median forward).
+      const centre = L.clone().multiplyScalar(mid(lat, 0.1)).addScaledVector(F, mid(fwd, 0.1));
       // The hips capsule sits at the hip bone height; spine/chest at the middle of their own vertices.
       const c = centre.addScaledVector(UP, row.name === "hips" ? pos.y : pct(up, 0.5));
       c1 = toLocal(c.clone().addScaledVector(L, half));
@@ -316,19 +323,36 @@ export function buildRagdollSpec(
       const dir = end.clone().sub(pos);
       const len = dir.length();
       dir.normalize();
+      // The axis runs through the limb's cross-section centroids (near and far thirds), not along the bone line,
+      // which sits off centre in many rigs; the radius is the median skin distance from that axis.
+      const offset = (lo: number, hi: number) => {
+        const sum = new THREE.Vector3();
+        let n = 0;
+        for (const p of P) {
+          const rel = p.clone().sub(pos);
+          const t = rel.dot(dir) / len;
+          if (t > lo && t < hi) {
+            sum.add(rel.addScaledVector(dir, -rel.dot(dir)));
+            n++;
+          }
+        }
+        return n >= 12 ? sum.multiplyScalar(1 / n) : new THREE.Vector3();
+      };
+      const o1 = offset(0.15, 0.45);
+      const o2 = offset(0.55, 0.85);
+      const axisAt = (t: number) => pos.clone().addScaledVector(dir, t * len).add(o1.clone().lerp(o2, (t - 0.3) / 0.4));
       const d: number[] = [];
       for (const p of P) {
-        const rel = p.clone().sub(pos);
-        const t = rel.dot(dir) / len;
-        if (t > 0.2 && t < 0.8) d.push(rel.addScaledVector(dir, -rel.dot(dir)).length());
+        const t = p.clone().sub(pos).dot(dir) / len;
+        if (t > 0.2 && t < 0.8) d.push(p.distanceTo(axisAt(t)));
       }
       radius = THREE.MathUtils.clamp(pct(d, 0.5), 0.015 * s16, 0.3 * len);
       if (!Number.isFinite(radius)) {
         radius = 0.12 * len;
         notes.push("no-verts");
       }
-      c1 = toLocal(pos.clone().addScaledVector(dir, 0.5 * radius));
-      c2 = toLocal(pos.clone().addScaledVector(dir, len - 0.5 * radius));
+      c1 = toLocal(axisAt((0.5 * radius) / len));
+      c2 = toLocal(axisAt(1 - (0.5 * radius) / len));
     } else if (row.kind === "hand") {
       const side = row.bone.startsWith("left") ? "left" : "right";
       const mid = has(`${side}MiddleProximal`) ? boneP(`${side}MiddleProximal`) : null;
@@ -367,18 +391,31 @@ export function buildRagdollSpec(
       c1 = toLocal(at(heel));
       c2 = toLocal(at(toe));
     } else {
-      // Head (and neck): from the neck base up to the head centre, head-width radius.
+      // Head: the skull. The cranium (the vertices above the face's lower half) gives the centre, from the middle of
+      // its robust extents across and front to back, and the radius, the median distance of its surface from that
+      // centre, with the crown on top; the face, a chin and the neck do not pull it forward or down. The capsule spans
+      // the skull's lower half to its centre (the head's mass sits there; the neck is covered by the chest below).
       const headPts = P.length ? P : [pos.clone().addScaledVector(UP, 0.12 * height)];
       if (!P.length) notes.push("no-verts");
       const lat = headPts.map((p) => p.dot(L));
-      const fwd = headPts.map((p) => p.dot(F));
       const top = pct(headPts.map((p) => p.y), 0.99);
       crownY = Math.max(crownY, pct(headPts.map((p) => p.y), 0.995));
-      radius = THREE.MathUtils.clamp((0.9 * (pct(lat, 0.95) - pct(lat, 0.05))) / 2, 0.05 * s16, 0.14 * s16);
-      const cxz = L.clone().multiplyScalar(pct(lat, 0.5)).addScaledVector(F, pct(fwd, 0.5));
-      const headC = cxz.clone().setY(top - radius);
+      const clampR = (r: number) => THREE.MathUtils.clamp(r, 0.05 * s16, 0.14 * s16);
+      radius = clampR((0.9 * (pct(lat, 0.95) - pct(lat, 0.05))) / 2);
+      let headC = new THREE.Vector3();
+      for (let pass = 0; pass < 3; pass++) {
+        const cranium = headPts.filter((p) => p.y > top - 1.4 * radius);
+        const src = cranium.length >= 30 ? cranium : headPts;
+        headC = L.clone()
+          .multiplyScalar(mid(src.map((p) => p.dot(L)), 0.03))
+          .addScaledVector(F, mid(src.map((p) => p.dot(F)), 0.03))
+          .setY(top - radius);
+        const r = pct(src.map((p) => p.distanceTo(headC)), 0.5);
+        if (Number.isFinite(r)) radius = clampR(r);
+        headC.setY(top - radius);
+      }
       c2 = toLocal(headC);
-      c1 = toLocal(pos.clone().addScaledVector(UP, Math.min(0.5 * radius, Math.max(0, headC.y - pos.y))));
+      c1 = toLocal(headC.clone().addScaledVector(UP, -Math.min(0.5 * radius, Math.max(0, headC.y - pos.y))));
     }
     const share = row.name === "spine" && !rows.some((r) => r.name === "chest") ? DE_LEVA.spine! + DE_LEVA.chest! : DE_LEVA[row.name.replace(/[LR]$/, "")]!;
     return { name: row.name, bone: row.bone, kind: row.kind, side: row.side, fold: row.fold.filter(has), parentIndex: -1, position: pos, quaternion: quat, c1, c2, radius, massShare: share, points: P.length, notes };

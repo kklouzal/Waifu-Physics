@@ -5,6 +5,7 @@ import * as THREE from "three";
 import {
   BODY_STATE_FLOATS,
   buildRagdollSpec,
+  segmentDistance,
   DEFAULT_HIP_RANGE,
   FRAME_FLOATS,
   loadPhysicsEngine,
@@ -367,4 +368,53 @@ test("hip range: a thigh within its range has no excess; past flexion, extension
   assert.ok(excessAt(-40, 0) > 0.4, "past extension");
   assert.ok(excessAt(0, 65) > 0.2, "past abduction");
   w.dispose();
+});
+
+test("capsule fit: a limb's axis runs through its cross-section centre, the head is centred on the skull despite a dense face", () => {
+  const h = syntheticHumanoid();
+  const g = h.mesh.geometry;
+  const bones = h.mesh.skeleton.bones;
+  const legIndex = bones.indexOf(h.bones.get("leftUpperLeg") as THREE.Bone);
+  const headIndex = bones.indexOf(h.bones.get("head") as THREE.Bone);
+  const L = h.bones.get("leftUpperLeg")!.getWorldPosition(new THREE.Vector3()).sub(h.bones.get("rightUpperLeg")!.getWorldPosition(new THREE.Vector3())).setY(0).normalize();
+  const F = new THREE.Vector3().crossVectors(L, new THREE.Vector3(0, 1, 0)).normalize();
+  // The thigh's flesh sits 3 cm forward of its bone line.
+  const pos = Array.from(g.attributes.position!.array as Float32Array);
+  const si = Array.from(g.attributes.skinIndex!.array as Uint16Array);
+  const sw = Array.from(g.attributes.skinWeight!.array as Float32Array);
+  for (let v = 0; v < pos.length / 3; v++) if (si[4 * v] === legIndex) for (let k = 0; k < 3; k++) pos[3 * v + k] = pos[3 * v + k]! + 0.03 * F.getComponent(k);
+  // A dense face: 300 vertices on the head's front surface, skinned to the head.
+  const headRing: THREE.Vector3[] = [];
+  for (let v = 0; v < pos.length / 3; v++) if (si[4 * v] === headIndex) headRing.push(new THREE.Vector3(pos[3 * v], pos[3 * v + 1], pos[3 * v + 2]));
+  const headCentre = headRing.reduce((s, p) => s.add(p), new THREE.Vector3()).multiplyScalar(1 / headRing.length);
+  const headRadius = headRing[0]!.clone().sub(headCentre).setY(0).length();
+  for (let i = 0; i < 300; i++) {
+    const p = headCentre.clone().addScaledVector(F, headRadius).addScaledVector(L, ((i % 15) / 15 - 0.5) * 0.4 * headRadius).add(new THREE.Vector3(0, (Math.floor(i / 15) / 20 - 0.5) * 0.6 * headRadius, 0));
+    pos.push(p.x, p.y, p.z);
+    si.push(headIndex, 0, 0, 0);
+    sw.push(1, 0, 0, 0);
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  geometry.setAttribute("skinIndex", new THREE.Uint16BufferAttribute(si, 4));
+  geometry.setAttribute("skinWeight", new THREE.Float32BufferAttribute(sw, 4));
+  const mesh = new THREE.SkinnedMesh(geometry, new THREE.MeshBasicMaterial());
+  h.root.add(mesh);
+  mesh.bind(h.mesh.skeleton);
+  h.mesh.removeFromParent();
+  h.root.updateMatrixWorld(true);
+  const spec = buildRagdollSpec(h.bones, [mesh], h.root);
+  const world = (name: string) => {
+    const b = spec.bodies.find((x) => x.name === name)!;
+    return { a: b.c1.clone().applyQuaternion(b.quaternion).add(b.position), b: b.c2.clone().applyQuaternion(b.quaternion).add(b.position), r: b.radius };
+  };
+  const leg = world("upperLegL");
+  const hip = h.bones.get("leftUpperLeg")!.getWorldPosition(new THREE.Vector3());
+  const knee = h.bones.get("leftLowerLeg")!.getWorldPosition(new THREE.Vector3());
+  const midFlesh = hip.clone().lerp(knee, 0.5).addScaledVector(F, 0.03);
+  const axisDistance = segmentDistance(midFlesh, midFlesh, leg.a, leg.b);
+  assert.ok(axisDistance < 0.004, `thigh axis ${axisDistance} m from the flesh centre`);
+  const head = world("head");
+  const offCentre = head.b.clone().sub(headCentre).setY(0).length();
+  assert.ok(offCentre < 0.01, `skull centre ${offCentre} m off the head's centre despite the face`);
 });

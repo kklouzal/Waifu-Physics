@@ -23,7 +23,7 @@ _rd_release,_rd_pin,_rd_pin_update,_rd_raycast,_rd_unpin,\
 _rd_reserve_bodies,_rd_reserve_joints,_rd_add_body,_rd_add_shape,_rd_set_filter,_rd_set_sleep_enabled,_rd_set_awake,\
 _rd_awake_states,_rd_set_mass,\
 _rd_sphere_query,\
-_rd_chains_create,_rd_chains_io,_rd_chains_destroy,_rd_chains_add_driver,_rd_chains_add_link,_rd_chains_add_pair,_rd_chains_ignore,\
+_rd_chains_create,_rd_chains_io,_rd_chains_destroy,_rd_chains_add_driver,_rd_chains_add_link,_rd_chains_add_pair,_rd_chains_ignore,_rd_chains_ignore_own,\
 _rd_chains_tune,_rd_chains_track,_rd_chains_set,_rd_chains_read,_rd_chains_read_local,_rd_chains_masses,_rd_world_profile"
 # -ffp-contract=off: upstream's determinism flag. gnu17: Box3D uses nanosleep (CMake's default C extensions).
 COMMON=(-O3 -std=gnu17 -ffp-contract=off -DNDEBUG -I"$B3/include" -I"$B3/src" -ffile-prefix-map="$ROOT"=.

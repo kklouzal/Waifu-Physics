@@ -1884,6 +1884,23 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_ignore( rdChains* c, int link, int body )
 	return c->pairCount++;
 }
 
+// Disables collision between link `link` and body `other` of this set (a collider driver its rest pose overlaps).
+// Uses a pair slot.
+EMSCRIPTEN_KEEPALIVE int rd_chains_ignore_own( rdChains* c, int link, int other )
+{
+	if ( c == NULL )
+		return RD_ERR_STATE;
+	if ( c->pairCount >= c->pairCapacity )
+		return RD_ERR_FULL;
+	if ( link < 0 || link >= c->count || !c->isLink[link] || other < 0 || other >= c->count || other == link )
+		return RD_ERR_INDEX;
+	b3FilterJointDef fd = b3DefaultFilterJointDef();
+	fd.base.bodyIdA = c->bodies[link];
+	fd.base.bodyIdB = c->bodies[other];
+	c->pairs[c->pairCount] = b3CreateFilterJoint( c->world->id, &fd );
+	return c->pairCount++;
+}
+
 // Drives of links [first, first + count): io[13 i ..] spring hertz, spring damping ratio, linear damping, angular
 // damping (1/s), gravity scale. Validated first.
 EMSCRIPTEN_KEEPALIVE int rd_chains_tune( rdChains* c, int first, int count )
