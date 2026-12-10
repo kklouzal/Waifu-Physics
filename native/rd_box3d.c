@@ -1199,7 +1199,8 @@ static float rdSqRoundPlane( b3Vec3 c, b3Vec3 core, float r, b3Vec3* n, float* d
 	return dist - r;
 }
 
-// Signed distance of c from the candidate's surface, and a separating plane.
+// Signed distance of c from the candidate's surface, and a separating plane (boxes: the distance only; their entries
+// are shape references the caller evaluates).
 static void rdSqPlane( const rdSqCandidate* item, b3Vec3 c, b3Vec3* n, float* d, float* sep )
 {
 	b3WorldTransform t = item->transform;
@@ -1220,9 +1221,22 @@ static void rdSqPlane( const rdSqCandidate* item, b3Vec3 c, b3Vec3* n, float* d,
 		*sep = rdSqRoundPlane( c, b3MulAdd( a, s, ab ), cap.radius, n, d );
 		return;
 	}
+	b3Vec3 local = b3InvTransformWorldPoint( t, c );
+	if ( item->box )
+	{
+		// A box needs no GJK: the distance from its centre and half extents (the entry is a shape reference; only
+		// the separation orders it, the plane is the caller's).
+		b3Vec3 q = b3Sub( local, item->boxCentre );
+		b3Vec3 e = { fabsf( q.x ) - item->boxHalf.x, fabsf( q.y ) - item->boxHalf.y, fabsf( q.z ) - item->boxHalf.z };
+		b3Vec3 outside = { e.x > 0.0f ? e.x : 0.0f, e.y > 0.0f ? e.y : 0.0f, e.z > 0.0f ? e.z : 0.0f };
+		float inside = e.x > e.y ? ( e.x > e.z ? e.x : e.z ) : ( e.y > e.z ? e.y : e.z );
+		*sep = b3Length( outside ) + ( inside < 0.0f ? inside : 0.0f );
+		*n = ( b3Vec3 ){ 0.0f, 1.0f, 0.0f };
+		*d = 0.0f;
+		return;
+	}
 	const b3HullData* hull = b3Shape_GetHull( item->shape );
 	const b3Plane* planes = b3GetHullPlanes( hull );
-	b3Vec3 local = b3InvTransformWorldPoint( t, c );
 	int best = 0;
 	float bestSep = -FLT_MAX;
 	for ( int i = 0; i < hull->faceCount; ++i )
