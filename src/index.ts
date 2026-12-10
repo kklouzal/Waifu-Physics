@@ -59,10 +59,11 @@ export {
   type ContactPlane,
   type SphereQueryFilter
 } from "./sphere-query.js";
-export { CHAIN_IO_FLOATS, ChainSet, DRIVE_TUNE_FLOATS, LOCAL_FLOATS, type ChainCapsule, type ChainFilter, type ChainLinkSpec, type ChainPairSpec } from "./chains.js";
+export { CHAIN_IO_FLOATS, ChainSet, DRIVE_TUNE_FLOATS, LOCAL_FLOATS, worldProfile, type WorldProfile, type ChainCapsule, type ChainFilter, type ChainLinkSpec, type ChainPairSpec } from "./chains.js";
 export {
   capsuleMass,
   CHAIN_GRAVITY,
+  CHAIN_MASS_RATIO,
   ChainRig,
   type ChainColliderDef,
   type ChainDef,

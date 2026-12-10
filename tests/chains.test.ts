@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import * as THREE from "three";
-import { ChainRig, ChainSet, loadPhysicsEngine, PhysicsInputError, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld } from "../src/index.js";
+import { CHAIN_MASS_RATIO, ChainRig, ChainSet, loadPhysicsEngine, PhysicsInputError, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld } from "../src/index.js";
 
 const wasm = (name: string) => readFile(new URL(`../wasm/${name}`, import.meta.url));
 let enginePromise: Promise<PhysicsEngine> | null = null;
@@ -133,4 +133,135 @@ test("gravity realism blends a weightless (authored) chain toward true gravity, 
   const real = droopAt(1);
   assert.ok(Math.abs(authored) < 0.01, `weightless chain droops ${authored} rad`);
   assert.ok(real > 0.1 && real < 1.2, `true gravity droop ${real} rad`);
+});
+
+/** root -> b0 (b0's child b1 `first` m below) -> b1 (tail `second` m below): a short helper above a long link. */
+function helperChain(first: number, second: number) {
+  const root = new THREE.Object3D();
+  root.position.set(0, 1.5, 0);
+  const b0 = new THREE.Bone();
+  const b1 = new THREE.Bone();
+  b1.position.set(0, -first, 0);
+  root.add(b0);
+  b0.add(b1);
+  root.updateMatrixWorld(true);
+  return { root, bones: [b0, b1], tail: new THREE.Vector3(0, -second, 0) };
+}
+
+test("a light helper link carrying a heavy one: its mass and inertia are floored, the joints hold under shaking", async () => {
+  const e = await engine();
+  const w = world(e, 16);
+  const c = helperChain(0.003, 0.08);
+  const rig = new ChainRig(w, [{ parent: c.root, bones: c.bones, restLocal: c.bones.map((b) => b.quaternion.clone()), tail: c.tail, links: [params({ radius: 0.0015 }), params({ radius: 0.02 })] }], [], [], { maxHertz: 120 });
+  const masses = rig.set.masses(rig.driverCount, 2);
+  assert.ok(masses[0]! >= masses[1]! / CHAIN_MASS_RATIO - 1e-9, `helper ${masses[0]} kg under ${masses[1]} kg`);
+  let stretch = 0;
+  for (let i = 0; i < 180; i++) {
+    c.root.position.x = 0.08 * Math.sin(i * DT * 2 * Math.PI * 2);
+    step(rig, w, c.root);
+    stretch = Math.max(stretch, rig.metrics().stretchMax);
+  }
+  assert.ok(stretch < 0.003, `stretch ${stretch} m`);
+  rig.dispose();
+  w.dispose();
+});
+
+/** A hanging 3-link chain and a kinematic capsule collider on its own bone (category 16). */
+function hangingWithCollider(e: PhysicsEngine, colliderAt: THREE.Vector3, linkRadius = 0.01) {
+  const w = world(e, 16);
+  const c = chain(3, 0.06, [0, -1, 0]);
+  const holder = new THREE.Object3D();
+  holder.position.copy(colliderAt);
+  c.root.add(holder);
+  c.root.updateMatrixWorld(true);
+  const collider = { bone: holder, c1: new THREE.Vector3(0, 0, -0.1), c2: new THREE.Vector3(0, 0, 0.1), radius: 0.04, category: 16, mask: 8 };
+  const rig = new ChainRig(w, [{ parent: c.root, bones: c.bones, restLocal: c.bones.map((b) => b.quaternion.clone()), tail: c.tail, links: c.bones.map(() => params({ mask: 1 | 16, radius: linkRadius })) }], [collider], [], { maxHertz: 120 });
+  return { w, c, holder, rig };
+}
+
+test("contacts: a collider over a link's joint anchor is passed (it cannot be resolved), one below the anchor pushes the link aside", async () => {
+  const e = await engine();
+  // The collider covers the first joint (the anchor at the root): no fight, the chain hangs at rest through it.
+  const covered = hangingWithCollider(e, new THREE.Vector3(0.01, -0.01, 0));
+  let stretch = 0;
+  for (let i = 0; i < 120; i++) {
+    step(covered.rig, covered.w, covered.c.root);
+    stretch = Math.max(stretch, covered.rig.metrics().stretchMax);
+  }
+  assert.ok(stretch < 0.002, `covered anchor: stretch ${stretch} m`);
+  assert.ok(covered.rig.metrics().deviationMax < 0.1, `covered anchor: deviation ${covered.rig.metrics().deviationMax} rad`);
+  covered.rig.dispose();
+  covered.w.dispose();
+  // Below the anchor, overlapping the links by 10 mm with their axis outside it: pushed out to the side, joints hold.
+  const below = hangingWithCollider(e, new THREE.Vector3(0.05, -0.12, 0), 0.02);
+  stretch = 0;
+  for (let i = 0; i < 120; i++) {
+    step(below.rig, below.w, below.c.root);
+    stretch = Math.max(stretch, below.rig.metrics().stretchMax);
+  }
+  const m = below.rig.metrics();
+  assert.ok(m.penetrationMax < 0.006, `below: penetration ${m.penetrationMax} m`);
+  assert.ok(m.deviationMax > 0.03, `below: pushed aside ${m.deviationMax} rad`);
+  assert.ok(stretch < 0.002, `below: stretch ${stretch} m`);
+  below.rig.dispose();
+  below.w.dispose();
+});
+
+test("contacts: a collider swept through a chain faster than the contact margin per step does not fling it", async () => {
+  const e = await engine();
+  for (const speed of [0.3, 6]) {
+    const s = hangingWithCollider(e, new THREE.Vector3(-0.3, -0.12, 0));
+    let stretch = 0;
+    let tail = 0;
+    let deviation = 0;
+    for (let i = 0; i < 150; i++) {
+      s.holder.position.x = Math.min(0.3, -0.3 + speed * i * DT);
+      step(s.rig, s.w, s.c.root);
+      const m = s.rig.metrics();
+      stretch = Math.max(stretch, m.stretchMax);
+      tail = Math.max(tail, m.tailSpeedMax);
+      deviation = Math.max(deviation, m.deviationMax);
+      assert.ok(m.finite);
+    }
+    assert.ok(stretch < 0.005, `${speed} m/s: stretch ${stretch} m`);
+    assert.ok(tail < 3, `${speed} m/s: tail speed ${tail} m/s`);
+    // The slow sweep pushes the chain aside on its way.
+    if (speed < 1) assert.ok(deviation > 0.3, `${speed} m/s: pushed ${deviation} rad`);
+    s.rig.dispose();
+    s.w.dispose();
+  }
+});
+
+test("steps before the frame's sample continue the anchor's sampled motion: no stop-and-jump when frames take 0 or 2 steps", async () => {
+  const e = await engine();
+  for (const extrapolate of [false, true]) {
+    const w = world(e, 8);
+    const c = chain(2, 0.05, [0, -1, 0]);
+    const rig = rigFor(w, c);
+    const v = 1;
+    const speeds: number[] = [];
+    const state = new Float32Array(13);
+    let t = 0;
+    rig.sample(0);
+    // Frames alternate 0 and 2 steps (the steps run before each frame's sample, as at the grab stage).
+    for (let frame = 0; frame < 40; frame++) {
+      const steps = frame % 2 ? 2 : 0;
+      for (let k = 0; k < steps; k++) {
+        rig.preStep(DT, extrapolate);
+        w.step(DT);
+        rig.postStep();
+        rig.set.read(0, 1, state);
+        if (frame > 4) speeds.push(state[7]!);
+      }
+      t += DT;
+      c.root.position.x = v * t;
+      c.root.updateMatrixWorld(true);
+      rig.sample(DT);
+    }
+    const spread = Math.max(...speeds) - Math.min(...speeds);
+    if (extrapolate) assert.ok(spread < 0.05 * v, `extrapolated anchor speeds ${Math.min(...speeds)}..${Math.max(...speeds)}`);
+    else assert.ok(spread > 0.5 * v, "holding the last sample stops and jumps (the case extrapolation removes)");
+    rig.dispose();
+    w.dispose();
+  }
 });

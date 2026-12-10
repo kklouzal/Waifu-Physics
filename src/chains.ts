@@ -56,6 +56,9 @@ export interface ChainLinkSpec extends ChainCapsule, ChainFilter {
   force: ArrayLike<number> | null;
   /** Island sleep velocity threshold (m/s); 0 keeps the link awake. */
   sleepThreshold: number;
+  /** Mass and inertia multipliers (>= 1) over the capsule's own; default 1. */
+  massScale?: number;
+  inertiaScale?: number;
 }
 
 export interface ChainPairSpec {
@@ -174,6 +177,8 @@ export class ChainSet {
     io[36] = s.hertz;
     io[37] = s.dampingRatio;
     io[41] = s.sleepThreshold;
+    io[42] = s.massScale ?? 1;
+    io[43] = s.inertiaScale ?? 1;
     this.push(0, 4);
     const index = this.check("chains addLink", e.call("rd_chains_add_link", this.handle, s.parent, s.category >>> 0, s.mask >>> 0));
     this.bodies = index + 1;
@@ -275,4 +280,26 @@ export class ChainSet {
     this.alive = false;
     this.engine.call("rd_chains_destroy", this.handle, this.world.disposed ? 0 : 1);
   }
+}
+
+/** Box3D's own breakdown of a world's last step (ms), for diagnostics. */
+export interface WorldProfile {
+  step: number;
+  pairs: number;
+  collide: number;
+  solve: number;
+  prepare: number;
+  integrateVelocities: number;
+  warmStart: number;
+  solveImpulses: number;
+  relaxImpulses: number;
+}
+
+export function worldProfile(world: PhysicsWorld): WorldProfile {
+  const { engine, handle } = world.native();
+  const code = engine.call("rd_world_profile", handle, engine.pointer(0));
+  if (code < 0) throw new PhysicsInputError("worldProfile", code);
+  const out = new Float32Array(9);
+  engine.take(0, out, 9);
+  return { step: out[0]!, pairs: out[1]!, collide: out[2]!, solve: out[3]!, prepare: out[4]!, integrateVelocities: out[5]!, warmStart: out[6]!, solveImpulses: out[7]!, relaxImpulses: out[8]! };
 }

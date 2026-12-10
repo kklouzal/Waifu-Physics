@@ -1445,10 +1445,30 @@ EMSCRIPTEN_KEEPALIVE int rd_sphere_query( rdWorld* w, int count, const float* sp
 // Pairs are soft distance joints between links (lateral skirt-panel constraints) or filter joints between a link
 // and a body of the world's table (rd_chains_ignore).
 // Filter bits are per shape (category, mask; 32 bits used). Inputs are validated as elsewhere in this file.
+//
+// Anchored contacts: a link turns about its joint anchor, which its parent holds. When a shape covers that anchor
+// (the posed body has moved a collider over the joint: a thigh over a skirt panel's root when seated, a chest
+// collider over an accessory's root in a fall), no rotation of the link can separate them and the contact only
+// fights the joint (stretch, spin). Tunnelled contacts: a body collider that moves further in one step than Box3D's
+// speculative margin (2 cm; an arm swinging through a ponytail, a ponytail swinging into the hips) is found deep
+// inside a link, with the link's axis inside it: pushing it out at contact speed flings the chain. The world's
+// pre-solve callback (installed by the first chain set) disables such contacts for the step: a link shape's contact
+// is skipped while its anchor lies inside the other shape or within RD_CHAIN_ANCHOR_SLOP of its surface, or (other
+// shape a capsule or sphere) while the link's core segment is inside it. The link then passes through and is
+// pushed out once shallow; other contacts are resolved as usual. Static shapes keep Box3D's continuous collision.
 // ================================================================================================
 
 #define RD_CHAIN_IO_FLOATS 13
 #define RD_CHAIN_IO_MIN_SLOTS 4
+// Box3D's linear slop: contacts are allowed to overlap this much.
+#define RD_CHAIN_ANCHOR_SLOP 0.005f
+
+struct rdChains;
+typedef struct rdChainRef
+{
+	struct rdChains* set;
+	int index;
+} rdChainRef;
 
 typedef struct rdChains
 {
@@ -1465,7 +1485,127 @@ typedef struct rdChains
 	int pairCount;
 	b3JointId* pairs;
 	float* io;
+	// Per body: the joint anchor in the parent body (links), and the link shape's user data.
+	float* anchor;
+	rdChainRef* refs;
 } rdChains;
+
+static bool chainRoundShape( b3ShapeId shape, b3Vec3* a, b3Vec3* b, float* radius );
+
+// Distance (m) from world point p to the surface of shape `shape` (<= 0 inside). Capsules and spheres exactly;
+// other shapes through Box3D's closest point (0 inside).
+static float chainSurfaceDistance( b3ShapeId shape, b3Vec3 p )
+{
+	b3Vec3 a, b;
+	float radius;
+	if ( chainRoundShape( shape, &a, &b, &radius ) )
+	{
+		b3Vec3 ab = b3Sub( b, a );
+		float len2 = b3Dot( ab, ab );
+		float u = len2 > 1.0e-12f ? b3ClampFloat( b3Dot( b3Sub( p, a ), ab ) / len2, 0.0f, 1.0f ) : 0.0f;
+		return b3Length( b3Sub( p, b3MulAdd( a, u, ab ) ) ) - radius;
+	}
+	return b3Length( b3Sub( b3Shape_GetClosestPoint( shape, p ), p ) );
+}
+
+// Distance between segments [p1, q1] and [p2, q2] (closest points of two segments, clamped; Ericson 5.1.9).
+static float chainSegmentDistance( b3Vec3 p1, b3Vec3 q1, b3Vec3 p2, b3Vec3 q2 )
+{
+	b3Vec3 d1 = b3Sub( q1, p1 ), d2 = b3Sub( q2, p2 ), r = b3Sub( p1, p2 );
+	float a = b3Dot( d1, d1 ), e = b3Dot( d2, d2 ), f = b3Dot( d2, r );
+	float s, t;
+	if ( a <= 1.0e-12f && e <= 1.0e-12f )
+		return b3Length( r );
+	if ( a <= 1.0e-12f )
+	{
+		s = 0.0f;
+		t = b3ClampFloat( f / e, 0.0f, 1.0f );
+	}
+	else
+	{
+		float c = b3Dot( d1, r );
+		if ( e <= 1.0e-12f )
+		{
+			t = 0.0f;
+			s = b3ClampFloat( -c / a, 0.0f, 1.0f );
+		}
+		else
+		{
+			float b = b3Dot( d1, d2 ), denom = a * e - b * b;
+			s = denom > 1.0e-12f ? b3ClampFloat( ( b * f - c * e ) / denom, 0.0f, 1.0f ) : 0.0f;
+			t = ( b * s + f ) / e;
+			if ( t < 0.0f )
+			{
+				t = 0.0f;
+				s = b3ClampFloat( -c / a, 0.0f, 1.0f );
+			}
+			else if ( t > 1.0f )
+			{
+				t = 1.0f;
+				s = b3ClampFloat( ( b - c ) / a, 0.0f, 1.0f );
+			}
+		}
+	}
+	return b3Length( b3Sub( b3MulAdd( p1, s, d1 ), b3MulAdd( p2, t, d2 ) ) );
+}
+
+// World core segment and radius of a capsule or sphere shape; false for other shape types.
+static bool chainRoundShape( b3ShapeId shape, b3Vec3* a, b3Vec3* b, float* radius )
+{
+	b3ShapeType type = b3Shape_GetType( shape );
+	if ( type == b3_capsuleShape )
+	{
+		b3Capsule cap = b3Shape_GetCapsule( shape );
+		*a = cap.center1;
+		*b = cap.center2;
+		*radius = cap.radius;
+	}
+	else if ( type == b3_sphereShape )
+	{
+		b3Sphere sph = b3Shape_GetSphere( shape );
+		*a = *b = sph.center;
+		*radius = sph.radius;
+	}
+	else
+		return false;
+	b3WorldTransform t = b3Body_GetTransform( b3Shape_GetBody( shape ) );
+	*a = b3Add( b3RotateVector( t.q, *a ), t.p );
+	*b = b3Add( b3RotateVector( t.q, *b ), t.p );
+	return true;
+}
+
+// Whether link shape `link` (pre-solve enabled: a chain link) may keep its contact with `other` this step.
+static bool chainContactResolvable( b3ShapeId link, b3ShapeId other )
+{
+	const rdChainRef* ref = (const rdChainRef*)b3Shape_GetUserData( link );
+	if ( ref == NULL )
+		return true;
+	const rdChains* c = ref->set;
+	int i = ref->index;
+	b3WorldTransform t = b3Body_GetTransform( c->bodies[c->parent[i]] );
+	const float* a = c->anchor + 3 * i;
+	b3Vec3 anchor = b3Add( b3RotateVector( t.q, ( b3Vec3 ){ a[0], a[1], a[2] } ), t.p );
+	if ( chainSurfaceDistance( other, anchor ) < RD_CHAIN_ANCHOR_SLOP )
+		return false;
+	b3Vec3 la, lb, oa, ob;
+	float lr, or;
+	if ( chainRoundShape( link, &la, &lb, &lr ) && chainRoundShape( other, &oa, &ob, &or ) )
+		return chainSegmentDistance( la, lb, oa, ob ) >= or;
+	return true;
+}
+
+static bool chainPreSolve( b3ShapeId shapeA, b3ShapeId shapeB, b3Pos point, b3Vec3 normal, void* context )
+{
+	(void)point;
+	(void)normal;
+	(void)context;
+	// Only chain link shapes enable pre-solve events; links never collide with links.
+	if ( b3Shape_ArePreSolveEventsEnabled( shapeA ) )
+		return chainContactResolvable( shapeA, shapeB );
+	if ( b3Shape_ArePreSolveEventsEnabled( shapeB ) )
+		return chainContactResolvable( shapeB, shapeA );
+	return true;
+}
 
 static int chainOk( const rdChains* c, int first, int count )
 {
@@ -1492,7 +1632,9 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 	c->pairs = calloc( (size_t)( pairCapacity > 0 ? pairCapacity : 1 ), sizeof( b3JointId ) );
 	// At least RD_CHAIN_IO_MIN_SLOTS slots: rd_chains_add_link reads its definition from the first four.
 	c->io = calloc( (size_t)( capacity > RD_CHAIN_IO_MIN_SLOTS ? capacity : RD_CHAIN_IO_MIN_SLOTS ) * RD_CHAIN_IO_FLOATS, sizeof( float ) );
-	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io )
+	c->anchor = calloc( (size_t)capacity * 3, sizeof( float ) );
+	c->refs = calloc( (size_t)capacity, sizeof( rdChainRef ) );
+	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io || !c->anchor || !c->refs )
 	{
 		free( c->bodies );
 		free( c->isLink );
@@ -1501,9 +1643,12 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 		free( c->force );
 		free( c->pairs );
 		free( c->io );
+		free( c->anchor );
+		free( c->refs );
 		free( c );
 		return NULL;
 	}
+	b3World_SetPreSolveCallback( w->id, chainPreSolve, NULL );
 	return c;
 }
 
@@ -1529,16 +1674,21 @@ EMSCRIPTEN_KEEPALIVE void rd_chains_destroy( rdChains* c, int destroyBodies )
 	free( c->force );
 	free( c->pairs );
 	free( c->io );
+	free( c->anchor );
+	free( c->refs );
 	free( c );
 }
 
-static void chainShape( b3BodyId id, const float* cap, float radius, float density, float friction, uint32_t category, uint32_t mask )
+// A capsule shape on body id; `ref` (links) marks it as a chain link for the anchored-contact rule.
+static void chainShape( b3BodyId id, const float* cap, float radius, float density, float friction, uint32_t category, uint32_t mask, rdChainRef* ref )
 {
 	b3ShapeDef sd = b3DefaultShapeDef();
 	sd.density = density;
 	sd.baseMaterial.friction = friction;
 	sd.filter.categoryBits = category;
 	sd.filter.maskBits = mask;
+	sd.userData = ref;
+	sd.enablePreSolveEvents = ref != NULL;
 	b3Capsule capsule = { { cap[0], cap[1], cap[2] }, { cap[3], cap[4], cap[5] }, radius };
 	b3CreateCapsuleShape( id, &sd, &capsule );
 }
@@ -1568,7 +1718,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_driver( rdChains* c, uint32_t category, u
 	bd.enableSleep = false;
 	b3BodyId id = b3CreateBody( c->world->id, &bd );
 	if ( radius > 0.0f )
-		chainShape( id, io + 7, radius, 1.0f, friction, category, mask );
+		chainShape( id, io + 7, radius, 1.0f, friction, category, mask, NULL );
 	int i = c->count++;
 	c->bodies[i] = id;
 	c->isLink[i] = 0;
@@ -1580,7 +1730,9 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_driver( rdChains* c, uint32_t category, u
 // [0..7) world frame; [7..13) capsule c1, c2 (body-local); 13 radius; 14 density; 15 friction; 16 linear damping;
 // 17 angular damping; 18 gravity scale; [19..26) joint frame A (parent-local); [26..33) joint frame B (link-local);
 // 33 cone; 34 twist lower; 35 twist upper; 36 spring hertz; 37 spring damping ratio; [38..41) constant world
-// force (N, applied every step while awake); 41 sleep threshold (m/s; <= 0: never sleeps). Returns the index.
+// force (N, applied every step while awake); 41 sleep threshold (m/s; <= 0: never sleeps); 42 mass scale and 43
+// inertia scale (>= 1) over the capsule's own (a light link carrying a much heavier one: see ChainRig). Returns the
+// index.
 EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t category, uint32_t mask )
 {
 	if ( c == NULL )
@@ -1598,12 +1750,14 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 		err = readFrame( io + 26, &fb );
 	if ( err != 0 )
 		return err;
-	if ( !allFinite( io + 7, 12 ) || !allFinite( io + 33, 9 ) )
+	if ( !allFinite( io + 7, 12 ) || !allFinite( io + 33, 11 ) )
 		return RD_ERR_NONFINITE;
 	float radius = io[13], density = io[14], friction = io[15], linDamp = io[16], angDamp = io[17];
 	float cone = io[33], twistLo = io[34], twistHi = io[35], hertz = io[36], damping = io[37];
+	float massScale = io[42], inertiaScale = io[43];
 	if ( !( radius > 0.0f ) || !( density > 0.0f ) || friction < 0.0f || linDamp < 0.0f || angDamp < 0.0f || cone < 0.0f ||
-		 cone > 3.14159265f || twistLo > twistHi || twistLo < -3.1f || twistHi > 3.1f || hertz < 0.0f || damping < 0.0f )
+		 cone > 3.14159265f || twistLo > twistHi || twistLo < -3.1f || twistHi > 3.1f || hertz < 0.0f || damping < 0.0f ||
+		 !( massScale >= 1.0f ) || !( inertiaScale >= 1.0f ) || massScale > 1.0e6f || inertiaScale > 1.0e9f )
 		return RD_ERR_PARAM;
 	b3BodyDef bd = b3DefaultBodyDef();
 	bd.type = b3_dynamicBody;
@@ -1616,7 +1770,18 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 	if ( io[41] > 0.0f )
 		bd.sleepThreshold = io[41];
 	b3BodyId id = b3CreateBody( c->world->id, &bd );
-	chainShape( id, io + 7, radius, density, friction, category, mask );
+	int i = c->count;
+	c->refs[i] = ( rdChainRef ){ c, i };
+	chainShape( id, io + 7, radius, density, friction, category, mask, &c->refs[i] );
+	if ( massScale > 1.0f || inertiaScale > 1.0f )
+	{
+		b3MassData md = b3Body_GetMassData( id );
+		md.mass *= massScale;
+		md.inertia.cx = b3MulSV( inertiaScale, md.inertia.cx );
+		md.inertia.cy = b3MulSV( inertiaScale, md.inertia.cy );
+		md.inertia.cz = b3MulSV( inertiaScale, md.inertia.cz );
+		b3Body_SetMassData( id, md );
+	}
 
 	b3SphericalJointDef jd = b3DefaultSphericalJointDef();
 	if ( c->world->constraintHertz > 0.0f )
@@ -1635,11 +1800,14 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 	jd.hertz = hertz;
 	jd.dampingRatio = damping;
 	jd.targetRotation = b3Quat_identity;
-	int i = c->count++;
+	c->count++;
 	c->bodies[i] = id;
 	c->isLink[i] = 1;
 	c->parent[i] = parent;
 	c->joints[i] = b3CreateSphericalJoint( c->world->id, &jd );
+	c->anchor[3 * i] = fa.p.x;
+	c->anchor[3 * i + 1] = fa.p.y;
+	c->anchor[3 * i + 2] = fa.p.z;
 	c->force[3 * i] = io[38];
 	c->force[3 * i + 1] = io[39];
 	c->force[3 * i + 2] = io[40];
@@ -1862,5 +2030,24 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_masses( rdChains* c, int first, int count )
 		return RD_ERR_INDEX;
 	for ( int i = first; i < first + count; ++i )
 		c->io[RD_CHAIN_IO_FLOATS * i] = c->isLink[i] ? b3Body_GetMass( c->bodies[i] ) : 0.0f;
+	return 0;
+}
+
+// Box3D's own profile of the world's last step (ms) into out[0..8): step, pairs, collide, solve, prepare
+// constraints, integrate velocities, warm start, solve impulses, relax impulses (diagnostics).
+EMSCRIPTEN_KEEPALIVE int rd_world_profile( rdWorld* w, float* out )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	b3Profile p = b3World_GetProfile( w->id );
+	out[0] = p.step;
+	out[1] = p.pairs;
+	out[2] = p.collide;
+	out[3] = p.solve;
+	out[4] = p.prepareConstraints;
+	out[5] = p.integrateVelocities;
+	out[6] = p.warmStart;
+	out[7] = p.solveImpulses;
+	out[8] = p.relaxImpulses;
 	return 0;
 }

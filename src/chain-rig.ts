@@ -29,6 +29,12 @@ import { ChainSet, DRIVE_TUNE_FLOATS, LOCAL_FLOATS } from "./chains.js";
 import { segmentDistance } from "./humanoid-ragdoll.js";
 
 export const CHAIN_GRAVITY = 9.81;
+/**
+ * Box3D's joints are soft constraints normalised to the two bodies they join, so a light link cannot hold a much
+ * heavier child (a 3 mm helper bone above a 10 g skirt panel stretched its joints by 10 cm and spun the panel).
+ * A link's mass and inertia are floored at its child's divided by this ratio (only such light links change).
+ */
+export const CHAIN_MASS_RATIO = 4;
 
 /** Physical parameters of one link and the joint to its parent. */
 export interface ChainLinkParams {
@@ -132,6 +138,11 @@ export interface ChainMetrics {
   relSpeedMax: number;
   relSpeedMean: number;
   /**
+   * Largest speed of a link's tail relative to its parent body from that relative rotation (m/s): what the drawn
+   * bone shows (a millimetre helper spinning fast moves nothing visible; a long strand at the same rate does).
+   */
+  tailSpeedMax: number;
+  /**
    * Deepest overlap with a shape a link collides with (m, 0 when none), of the links' free halves (from the middle to
    * the tail, as the classic springs test their tails): the half at the joint cannot leave a shape it is anchored
    * in (a skirt panel's top inside a seated thigh).
@@ -144,7 +155,7 @@ export interface ChainMetrics {
   /** Every link state is finite. */
   finite: boolean;
   /** Where the maxima are (bone names; the penetrated shape: "collider <i>", "body <world index>" or "floor"). */
-  worst: { stretch: string; relSpeed: string; penetration: string; shape: string };
+  worst: { stretch: string; relSpeed: string; tailSpeed: string; penetration: string; shape: string };
 }
 
 /** World shapes metrics() checks links against (capsules with their category and world-table body, a floor). */
@@ -198,6 +209,7 @@ const v2 = new THREE.Vector3();
 const v3 = new THREE.Vector3();
 const q1 = new THREE.Quaternion();
 const q2 = new THREE.Quaternion();
+const q3 = new THREE.Quaternion();
 const s1 = new THREE.Vector3();
 const Z = new THREE.Vector3(0, 0, 1);
 /** Capsule mass and transverse inertia about its centre (cylinder plus two hemispheres). */
@@ -340,7 +352,8 @@ export class ChainRig {
   private addChain(chain: ChainDef, anchor: number, frame: Float32Array): void {
     const n = chain.bones.length;
     if (chain.restLocal.length !== n || chain.links.length !== n) throw new Error("chain rig: bones, rest rotations and link params differ in length");
-    let parentBody = anchor;
+    // Geometry and the capsule's own mass first: a link's mass and inertia are floored at its child's / CHAIN_MASS_RATIO.
+    const geo = [];
     let parentScale = worldScale(chain.parent);
     for (let j = 0; j < n; j++) {
       const bone = chain.bones[j]!;
@@ -352,14 +365,23 @@ export class ChainRig {
       const length = tailLocal.length() * s;
       if (!(length > 1e-4) || !(p.radius > 0)) throw new Error(`chain rig: ${bone.name} has no length or radius`);
       const dir = tailLocal.clone().normalize();
-      const align = new THREE.Quaternion().setFromUnitVectors(Z, dir);
       const radius = Math.min(p.radius, 0.5 * length);
       const c1 = dir.clone().multiplyScalar(radius);
       const c2 = dir.clone().multiplyScalar(Math.max(radius, length - radius));
-      const anchorPos = bone.position.clone().multiplyScalar(parentScale);
+      const own = capsuleMass(c1.distanceTo(c2), radius, p.density);
+      geo.push({ bone, p, s, length, dir, radius, c1, c2, anchorPos: bone.position.clone().multiplyScalar(parentScale), own, mass: own.mass, inertia: own.inertia });
+      parentScale = s;
+    }
+    for (let j = n - 2; j >= 0; j--) {
+      geo[j]!.mass = Math.max(geo[j]!.mass, geo[j + 1]!.mass / CHAIN_MASS_RATIO);
+      geo[j]!.inertia = Math.max(geo[j]!.inertia, geo[j + 1]!.inertia / CHAIN_MASS_RATIO);
+    }
+    let parentBody = anchor;
+    for (let j = 0; j < n; j++) {
+      const { bone, p, length, dir, radius, c1, c2, anchorPos, own, mass, inertia } = geo[j]!;
+      const align = new THREE.Quaternion().setFromUnitVectors(Z, dir);
       const frameA = new THREE.Quaternion().copy(chain.restLocal[j]!).multiply(align);
       writeFrame(bone, frame, 0);
-      const { mass, inertia } = capsuleMass(c1.distanceTo(c2), radius, p.density);
       const force = p.acceleration ? [p.acceleration[0] * mass, p.acceleration[1] * mass, p.acceleration[2] * mass] : null;
       const body = this.set.addLink({
         parent: parentBody,
@@ -380,8 +402,10 @@ export class ChainRig {
         hertz: 0,
         dampingRatio: 0,
         force,
-        // The engine's own (world-velocity) sleep stays off: holding decides relative to the anchor.
+        // Island sleep stays off: anchors that move every frame wake jointed islands anyway.
         sleepThreshold: 0,
+        massScale: mass / own.mass,
+        inertiaScale: inertia / own.inertia,
         category: p.category,
         mask: p.mask
       });
@@ -410,7 +434,6 @@ export class ChainRig {
       });
       for (const other of p.ignore ?? []) this.set.ignore(body, other);
       parentBody = body;
-      parentScale = s;
     }
   }
 
@@ -581,10 +604,12 @@ export class ChainRig {
   /**
    * Before a world step of dt: drivers move to their pose at the step's end time, interpolated between the last two
    * samples by time, so their velocities are smooth whatever the phase of the steps against the frames (the world
-   * may take 0, 1 or 2 steps in a frame). A step past the last sample holds it (no extrapolation: a step that runs
-   * before the frame's sample lags it by that frame instead of overshooting it).
+   * may take 0, 1 or 2 steps in a frame). Past the last sample: with `extrapolate` (steps that run before the frame's
+   * sample is taken, e.g. while the grab steps at its stage) the drivers continue the last sampled motion by up to one
+   * sample interval, so a frame of 0 or 2 steps does not stop and then jump them (a jerk that whipped short stiff links);
+   * otherwise they hold the last sample.
    */
-  preStep(dt: number): void {
+  preStep(dt: number, extrapolate = false): void {
     // After a placement the first step ends at the sample (physics time starts where the pose was taken).
     if (this.stepSync) {
       this.stepTime = this.curTime - dt;
@@ -594,7 +619,7 @@ export class ChainRig {
     const span = this.curTime - this.prevTime;
     // Physics and frame time drift apart only through dropped time (a long frame): resynchronise.
     if (Math.abs(this.stepTime - this.curTime) > 2 * dt + span) this.stepTime = this.curTime;
-    const u = span > 0 ? Math.min(Math.max((this.stepTime - this.prevTime) / span, 0), 1) : 1;
+    const u = span > 0 ? Math.min(Math.max((this.stepTime - this.prevTime) / span, 0), extrapolate ? 2 : 1) : 1;
     const a = this.prevDriver;
     const b = this.curDriver;
     const o = this.stepDriver;
@@ -605,7 +630,18 @@ export class ChainRig {
       o[f + 2] = a[f + 2]! + (b[f + 2]! - a[f + 2]!) * u;
       q1.set(a[f + 3]!, a[f + 4]!, a[f + 5]!, a[f + 6]!);
       q2.set(b[f + 3]!, b[f + 4]!, b[f + 5]!, b[f + 6]!);
-      q1.slerp(q2, u);
+      if (u <= 1) q1.slerp(q2, u);
+      else {
+        // (q_b q_a^-1)^(u - 1) q_b: the last interval's world-frame rotation continued (shortest arc).
+        q3.copy(q1).invert().premultiply(q2);
+        if (q3.w < 0) q3.set(-q3.x, -q3.y, -q3.z, -q3.w);
+        const angle = 2 * Math.acos(Math.min(1, q3.w));
+        const sin = Math.sqrt(Math.max(0, 1 - q3.w * q3.w));
+        const k = angle * (u - 1);
+        if (sin > 1e-9) q3.set((q3.x / sin) * Math.sin(k / 2), (q3.y / sin) * Math.sin(k / 2), (q3.z / sin) * Math.sin(k / 2), Math.cos(k / 2));
+        else q3.identity();
+        q1.copy(q3).multiply(q2);
+      }
       o[f + 3] = q1.x;
       o[f + 4] = q1.y;
       o[f + 5] = q1.z;
@@ -668,11 +704,12 @@ export class ChainRig {
     let stretchSum = 0;
     let relMax = 0;
     let relSum = 0;
+    let tailMax = 0;
     let penetration = 0;
     let deviation = 0;
     let finite = true;
     let penetrationAny = 0;
-    const worst = { stretch: "", relSpeed: "", penetration: "", shape: "" };
+    const worst = { stretch: "", relSpeed: "", tailSpeed: "", penetration: "", shape: "" };
     const pp = new THREE.Vector3();
     const pq = new THREE.Quaternion();
     const lp = new THREE.Vector3();
@@ -698,6 +735,11 @@ export class ChainRig {
       if (rel > relMax) worst.relSpeed = l.bone.name;
       relMax = Math.max(relMax, rel);
       relSum += rel;
+      const tail = rel * l.tail.length();
+      if (tail > tailMax) {
+        tailMax = tail;
+        worst.tailSpeed = l.bone.name;
+      }
       deviation = Math.max(deviation, q1.copy(pq).invert().multiply(lq).angleTo(l.restLocal));
       const a = l.c1.clone().applyQuaternion(lq).add(lp);
       const b = l.c2.clone().applyQuaternion(lq).add(lp);
@@ -735,6 +777,7 @@ export class ChainRig {
       stretchMean: n ? stretchSum / n : 0,
       relSpeedMax: relMax,
       relSpeedMean: n ? relSum / n : 0,
+      tailSpeedMax: tailMax,
       penetrationMax: Math.max(0, penetration),
       penetrationAnyMax: Math.max(0, penetrationAny),
       deviationMax: deviation,

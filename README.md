@@ -97,6 +97,18 @@ read in one call), `write(alpha)` sets the bones' local rotations interpolated b
   and makes frequency-stiffened links hold their sag limit by the same share.
 - `ChainSet` is the native table behind it (any size: its own body tables and I/O buffer, two boundary crossings
   per step); `ignore(link, body)` filters a link against a body of the world's table (a body capsule it rests in).
+- Mass ratio: Box3D joints are soft constraints normalised to the two bodies they join, so a light link cannot hold
+  a much heavier child (a millimetre helper bone above a skirt panel). Each link's mass and inertia are floored at
+  its child's divided by `CHAIN_MASS_RATIO` (4).
+- Contacts the solver cannot resolve are skipped for the step (a world pre-solve callback, installed by the first
+  chain set): a link's contact while its joint anchor lies inside the other shape (or within 5 mm of it: the posed
+  body moved a collider over the joint), and, against capsules and spheres, while the link's axis is inside the
+  shape (a body collider that tunnelled in during one step). The link passes and is pushed out once shallow.
+- `preStep(dt, extrapolate)`: steps that run before the frame's sample (a grab stepping at its own stage)
+  continue the last sampled motion to the step's time instead of holding the sample, so frames of 0 or 2 steps
+  do not stop and then jump the anchors.
+- `metrics()` reports stretch, relative angular and tail speed, penetration and deviation; `worldProfile(world)`
+  gives Box3D's own breakdown of the last step.
 
 ## Engine notes
 
