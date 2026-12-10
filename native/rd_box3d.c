@@ -1736,20 +1736,3 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_masses( rdChains* c, int first, int count )
 		c->io[RD_CHAIN_IO_FLOATS * i] = c->isLink[i] ? b3Body_GetMass( c->bodies[i] ) : 0.0f;
 	return 0;
 }
-
-// ================================================================================================
-// World substeps (springbox): the solver substep count of the following steps. A persistent scene steps with
-// fewer substeps while only light, well-conditioned bodies move (chains, kinematic capsules) and with more
-// while an articulated ragdoll hangs or tumbles (its joint stretch needs them).
-// ================================================================================================
-
-// subSteps 1..64. Joint constraint softness is clamped by Box3D per step to a quarter of the substep rate.
-EMSCRIPTEN_KEEPALIVE int rd_world_set_substeps( rdWorld* w, int subSteps )
-{
-	if ( w == NULL )
-		return RD_ERR_STATE;
-	if ( subSteps < 1 || subSteps > 64 )
-		return RD_ERR_PARAM;
-	w->subSteps = subSteps;
-	return 0;
-}

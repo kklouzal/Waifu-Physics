@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import * as THREE from "three";
-import { ChainRig, ChainSet, loadPhysicsEngine, PhysicsInputError, setWorldSubSteps, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld } from "../src/index.js";
+import { ChainRig, ChainSet, loadPhysicsEngine, PhysicsInputError, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld } from "../src/index.js";
 
 const wasm = (name: string) => readFile(new URL(`../wasm/${name}`, import.meta.url));
 let enginePromise: Promise<PhysicsEngine> | null = null;
@@ -133,14 +133,4 @@ test("gravity realism blends a weightless (authored) chain toward true gravity, 
   const real = droopAt(1);
   assert.ok(Math.abs(authored) < 0.01, `weightless chain droops ${authored} rad`);
   assert.ok(real > 0.1 && real < 1.2, `true gravity droop ${real} rad`);
-});
-
-test("world substeps are validated", async () => {
-  const e = await engine();
-  const w = world(e, 16);
-  setWorldSubSteps(w, 8);
-  w.step(DT);
-  assert.throws(() => setWorldSubSteps(w, 0), PhysicsInputError);
-  assert.throws(() => setWorldSubSteps(w, 65), PhysicsInputError);
-  w.dispose();
 });

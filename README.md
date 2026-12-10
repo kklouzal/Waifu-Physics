@@ -86,8 +86,6 @@ read in one call), `write(alpha)` sets the bones' local rotations interpolated b
   and makes frequency-stiffened links hold their sag limit by the same share.
 - `ChainSet` is the native table behind it (any size: its own body tables and I/O buffer, two boundary crossings
   per step); `ignore(link, body)` filters a link against a body of the world's table (a body capsule it rests in).
-- `setWorldSubSteps(world, n)` changes the solver substeps of later steps (a persistent world can step chains and
-  kinematic bodies with fewer substeps than an articulated ragdoll needs).
 
 ## Engine notes
 
