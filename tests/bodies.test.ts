@@ -77,6 +77,13 @@ test("box, hull, capsule and sphere bodies get their mass from density, fall, re
     w.setBodies(b, 1, s);
     return b;
   });
+  // A real mass whatever the hull's volume; a bad one is refused.
+  const cup = prop(w, 2, { kind: "hull", points: cylinderPoints(0.04, 0.12, 16) });
+  w.setMass(cup, 0.2);
+  assert.ok(Math.abs(w.mass(cup) - 0.2) < 1e-6);
+  assert.throws(() => w.setMass(cup, 0), PhysicsInputError);
+  assert.throws(() => w.setMass(cup, Number.NaN), PhysicsInputError);
+  w.destroyBody(cup);
   shapes.forEach(([, volume], i) => assert.ok(Math.abs(w.mass(bodies[i]!) - 500 * volume) / (500 * volume) < 0.02, `mass ${i}: ${w.mass(bodies[i]!)} vs ${500 * volume}`));
   run(w, 300);
   const state = new Float32Array(BODY_STATE_FLOATS);

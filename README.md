@@ -54,6 +54,20 @@ Helpers for animated characters:
 - `PoseBinding.write`: key bones take the body rotations; bones folded into a body (shoulders, upper chest, a
   head on a neck body, toes) keep their animated local rotation.
 
+Shared scenes (one persistent world for a ragdoll, props and anything else):
+
+- `addBody(frame, { type, linearDamping, angularDamping, gravityScale, sleepThreshold, bullet, enableSleep })` and
+  `addShape(body, shape, material, filter)`: generic rigid bodies with box, capsule, sphere and convex-hull shapes
+  (hulls of up to 1024 points, kept to at most 32 vertices), a density-based mass (`setMass` sets a real mass and
+  scales the inertia with it) and a collision filter (category and mask bits; `setFilter` changes it later).
+  `bullet`: continuous collision against dynamic and kinematic bodies too (static ones always), for small fast
+  props.
+- Sleep: `awakeStates`, `setAwake`, `setSleepEnabled` (a `Ragdoll` never sleeps: its drives act every step).
+- Slots are reused: destroying a body frees its index and those of its joints, a pin on it and a grab on it, so
+  a world can replace bodies for as long as it lives (512 bodies, 1024 joints, 8 pins at once). An owner forgets
+  an index it destroyed. `reserveBodies(n)` / `reserveJoints(n)` make the next n additions contiguous (a
+  `Ragdoll` does this); `Ragdoll.dispose()` removes a ragdoll from a world that stays.
+
 ## Engine notes
 
 - Box3D springs (joint drives, the motor-joint grab, the support pin) are soft constraints normalised to the

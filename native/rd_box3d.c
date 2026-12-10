@@ -1039,3 +1039,26 @@ EMSCRIPTEN_KEEPALIVE int rd_awake_states( rdWorld* w, int first, int count, floa
 	}
 	return awake;
 }
+
+// Sets a dynamic body's mass (kg), keeping its centre of mass and scaling its inertia with it: a prop gets
+// its real mass whatever volume its collision hull has.
+EMSCRIPTEN_KEEPALIVE int rd_set_mass( rdWorld* w, int body, float mass )
+{
+	if ( !bodyOk( w, body ) )
+		return RD_ERR_INDEX;
+	if ( !finiteScalar( mass ) )
+		return RD_ERR_NONFINITE;
+	b3BodyId id = w->bodies[body];
+	if ( !( mass > 0.0f ) || !( mass <= 1.0e6f ) || b3Body_GetType( id ) != b3_dynamicBody )
+		return RD_ERR_PARAM;
+	b3MassData md = b3Body_GetMassData( id );
+	if ( !( md.mass > 0.0f ) )
+		return RD_ERR_STATE;
+	float k = mass / md.mass;
+	md.mass = mass;
+	md.inertia.cx = b3MulSV( k, md.inertia.cx );
+	md.inertia.cy = b3MulSV( k, md.inertia.cy );
+	md.inertia.cz = b3MulSV( k, md.inertia.cz );
+	b3Body_SetMassData( id, md );
+	return 0;
+}
