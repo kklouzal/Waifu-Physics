@@ -265,3 +265,52 @@ test("steps before the frame's sample continue the anchor's sampled motion: no s
     w.dispose();
   }
 });
+
+test("a chain linked through static basis nodes (not bones) moves like the same chain of direct children", async () => {
+  const e = await engine();
+  const tips: THREE.Vector3[][] = [];
+  for (const basis of [false, true]) {
+    const w = world(e, 16);
+    const root = new THREE.Object3D();
+    root.position.set(0, 1.5, 0);
+    const bones: THREE.Bone[] = [];
+    let parent: THREE.Object3D = root;
+    const turn = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), 0.4);
+    for (let j = 0; j < 4; j++) {
+      const b = new THREE.Bone();
+      const offset = new THREE.Vector3(0.06, -0.02, 0).multiplyScalar(j > 0 ? 1 : 0);
+      if (basis && j > 0) {
+        // The basis node holds the offset and a rotation; the bone sits at its origin with the inverse rotation.
+        const node = new THREE.Object3D();
+        node.position.copy(offset);
+        node.quaternion.copy(turn);
+        b.quaternion.copy(turn).invert();
+        parent.add(node);
+        node.add(b);
+      } else {
+        b.position.copy(offset);
+        parent.add(b);
+      }
+      bones.push(b);
+      parent = b;
+    }
+    root.updateMatrixWorld(true);
+    const tail = new THREE.Vector3(0.06, -0.02, 0).applyQuaternion(bones[3]!.getWorldQuaternion(new THREE.Quaternion()).invert());
+    const rig = new ChainRig(w, [{ parent: root, bones, restLocal: bones.map((b) => b.quaternion.clone()), tail, links: bones.map(() => params()) }], [], [], { maxHertz: 120 });
+    const run: THREE.Vector3[] = [];
+    for (let i = 0; i < 90; i++) {
+      root.position.x = 0.1 * Math.sin(i * DT * 2 * Math.PI * 1.5);
+      step(rig, w, root);
+      root.updateMatrixWorld(true);
+      run.push(bones[3]!.getWorldPosition(new THREE.Vector3()));
+    }
+    assert.ok(rig.metrics().stretchMax < 0.003);
+    tips.push(run);
+    rig.dispose();
+    w.dispose();
+  }
+  const moved = tips[0]!.reduce((m, p) => Math.max(m, p.distanceTo(tips[0]![0]!)), 0);
+  const apart = tips[0]!.reduce((m, p, i) => Math.max(m, p.distanceTo(tips[1]![i]!)), 0);
+  assert.ok(moved > 0.02, `the chain swings (${moved} m)`);
+  assert.ok(apart < 0.002, `basis-linked and direct chains apart by ${apart} m`);
+});
