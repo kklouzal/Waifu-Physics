@@ -1731,8 +1731,9 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_driver( rdChains* c, uint32_t category, u
 // 17 angular damping; 18 gravity scale; [19..26) joint frame A (parent-local); [26..33) joint frame B (link-local);
 // 33 cone; 34 twist lower; 35 twist upper; 36 spring hertz; 37 spring damping ratio; [38..41) constant world
 // force (N, applied every step while awake); 41 sleep threshold (m/s; <= 0: never sleeps); 42 mass scale and 43
-// inertia scale (>= 1) over the capsule's own (a light link carrying a much heavier one: see ChainRig). Returns the
-// index.
+// inertia scale (>= 1) over the capsule's own (a light link carrying a much heavier one: see ChainRig); 44 axial
+// inertia floor in [0, 1], a fraction of the transverse inertia (a thin capsule spins about its own axis at almost
+// no cost: twist rattled at 100-200 rad/s inside its limit). Returns the index.
 EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t category, uint32_t mask )
 {
 	if ( c == NULL )
@@ -1750,14 +1751,15 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 		err = readFrame( io + 26, &fb );
 	if ( err != 0 )
 		return err;
-	if ( !allFinite( io + 7, 12 ) || !allFinite( io + 33, 11 ) )
+	if ( !allFinite( io + 7, 12 ) || !allFinite( io + 33, 12 ) )
 		return RD_ERR_NONFINITE;
 	float radius = io[13], density = io[14], friction = io[15], linDamp = io[16], angDamp = io[17];
 	float cone = io[33], twistLo = io[34], twistHi = io[35], hertz = io[36], damping = io[37];
-	float massScale = io[42], inertiaScale = io[43];
+	float massScale = io[42], inertiaScale = io[43], axialFloor = io[44];
 	if ( !( radius > 0.0f ) || !( density > 0.0f ) || friction < 0.0f || linDamp < 0.0f || angDamp < 0.0f || cone < 0.0f ||
 		 cone > 3.14159265f || twistLo > twistHi || twistLo < -3.1f || twistHi > 3.1f || hertz < 0.0f || damping < 0.0f ||
-		 !( massScale >= 1.0f ) || !( inertiaScale >= 1.0f ) || massScale > 1.0e6f || inertiaScale > 1.0e9f )
+		 !( massScale >= 1.0f ) || !( inertiaScale >= 1.0f ) || massScale > 1.0e6f || inertiaScale > 1.0e9f || !( axialFloor >= 0.0f ) ||
+		 axialFloor > 1.0f )
 		return RD_ERR_PARAM;
 	b3BodyDef bd = b3DefaultBodyDef();
 	bd.type = b3_dynamicBody;
@@ -1773,13 +1775,30 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 	int i = c->count;
 	c->refs[i] = ( rdChainRef ){ c, i };
 	chainShape( id, io + 7, radius, density, friction, category, mask, &c->refs[i] );
-	if ( massScale > 1.0f || inertiaScale > 1.0f )
+	b3Vec3 axis = b3Sub( ( b3Vec3 ){ io[10], io[11], io[12] }, ( b3Vec3 ){ io[7], io[8], io[9] } );
+	float axisLength = b3Length( axis );
+	if ( massScale > 1.0f || inertiaScale > 1.0f || ( axialFloor > 0.0f && axisLength > 1.0e-6f ) )
 	{
 		b3MassData md = b3Body_GetMassData( id );
 		md.mass *= massScale;
 		md.inertia.cx = b3MulSV( inertiaScale, md.inertia.cx );
 		md.inertia.cy = b3MulSV( inertiaScale, md.inertia.cy );
 		md.inertia.cz = b3MulSV( inertiaScale, md.inertia.cz );
+		if ( axialFloor > 0.0f && axisLength > 1.0e-6f )
+		{
+			// Axial inertia a.I.a raised to axialFloor x the transverse ((trace - axial) / 2) along a a^T.
+			b3Vec3 a = b3MulSV( 1.0f / axisLength, axis );
+			b3Vec3 ia = { b3Dot( md.inertia.cx, a ), b3Dot( md.inertia.cy, a ), b3Dot( md.inertia.cz, a ) };
+			float axial = b3Dot( ia, a );
+			float transverse = 0.5f * ( md.inertia.cx.x + md.inertia.cy.y + md.inertia.cz.z - axial );
+			float add = axialFloor * transverse - axial;
+			if ( add > 0.0f )
+			{
+				md.inertia.cx = b3MulAdd( md.inertia.cx, add * a.x, a );
+				md.inertia.cy = b3MulAdd( md.inertia.cy, add * a.y, a );
+				md.inertia.cz = b3MulAdd( md.inertia.cz, add * a.z, a );
+			}
+		}
 		b3Body_SetMassData( id, md );
 	}
 

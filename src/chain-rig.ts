@@ -35,6 +35,12 @@ export const CHAIN_GRAVITY = 9.81;
  * A link's mass and inertia are floored at its child's divided by this ratio (only such light links change).
  */
 export const CHAIN_MASS_RATIO = 4;
+/**
+ * A link's axial inertia is at least this share of its transverse inertia. A thin capsule spins about its own axis
+ * at almost no cost (a 77 cm strand: 0.2%), and its twist rattled at 100-200 rad/s inside the twist limit; strand
+ * cards and skirt panels have width (a card a quarter as wide as long: 6%; a square panel: 100%).
+ */
+export const CHAIN_AXIAL_INERTIA = 0.25;
 
 /** Physical parameters of one link and the joint to its parent. */
 export interface ChainLinkParams {
@@ -138,8 +144,9 @@ export interface ChainMetrics {
   relSpeedMax: number;
   relSpeedMean: number;
   /**
-   * Largest speed of a link's tail relative to its parent body from that relative rotation (m/s): what the drawn
-   * bone shows (a millimetre helper spinning fast moves nothing visible; a long strand at the same rate does).
+   * Largest speed of a link's tail relative to its parent body from that relative rotation (m/s; the rotation about
+   * axes across the link): what the drawn bone shows (a millimetre helper spinning fast moves nothing visible; a long
+   * strand at the same rate does).
    */
   tailSpeedMax: number;
   /**
@@ -406,6 +413,7 @@ export class ChainRig {
         sleepThreshold: 0,
         massScale: mass / own.mass,
         inertiaScale: inertia / own.inertia,
+        axialInertia: CHAIN_AXIAL_INERTIA,
         category: p.category,
         mask: p.mask
       });
@@ -735,7 +743,10 @@ export class ChainRig {
       if (rel > relMax) worst.relSpeed = l.bone.name;
       relMax = Math.max(relMax, rel);
       relSum += rel;
-      const tail = rel * l.tail.length();
+      // Only rotation about an axis across the link moves its tail (a spin about its own axis does not).
+      v2.set(ls[10]! - ps[10]!, ls[11]! - ps[11]!, ls[12]! - ps[12]!);
+      v3.copy(l.tail).normalize().applyQuaternion(lq);
+      const tail = v2.cross(v3).length() * l.tail.length();
       if (tail > tailMax) {
         tailMax = tail;
         worst.tailSpeed = l.bone.name;

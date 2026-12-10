@@ -99,7 +99,9 @@ read in one call), `write(alpha)` sets the bones' local rotations interpolated b
   per step); `ignore(link, body)` filters a link against a body of the world's table (a body capsule it rests in).
 - Mass ratio: Box3D joints are soft constraints normalised to the two bodies they join, so a light link cannot hold
   a much heavier child (a millimetre helper bone above a skirt panel). Each link's mass and inertia are floored at
-  its child's divided by `CHAIN_MASS_RATIO` (4).
+  its child's divided by `CHAIN_MASS_RATIO` (4), and its axial inertia at `CHAIN_AXIAL_INERTIA` (0.25) of its
+  transverse inertia (a thin capsule spins about its own axis at almost no cost and rattled inside its twist limit;
+  strand cards and skirt panels have width).
 - Contacts the solver cannot resolve are skipped for the step (a world pre-solve callback, installed by the first
   chain set): a link's contact while its joint anchor lies inside the other shape (or within 5 mm of it: the posed
   body moved a collider over the joint), and, against capsules and spheres, while the link's axis is inside the

@@ -59,6 +59,8 @@ export interface ChainLinkSpec extends ChainCapsule, ChainFilter {
   /** Mass and inertia multipliers (>= 1) over the capsule's own; default 1. */
   massScale?: number;
   inertiaScale?: number;
+  /** Axial inertia floor as a fraction of the transverse (0..1); default 0. */
+  axialInertia?: number;
 }
 
 export interface ChainPairSpec {
@@ -179,6 +181,7 @@ export class ChainSet {
     io[41] = s.sleepThreshold;
     io[42] = s.massScale ?? 1;
     io[43] = s.inertiaScale ?? 1;
+    io[44] = s.axialInertia ?? 0;
     this.push(0, 4);
     const index = this.check("chains addLink", e.call("rd_chains_add_link", this.handle, s.parent, s.category >>> 0, s.mask >>> 0));
     this.bodies = index + 1;

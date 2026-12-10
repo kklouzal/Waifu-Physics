@@ -63,6 +63,7 @@ export { CHAIN_IO_FLOATS, ChainSet, DRIVE_TUNE_FLOATS, LOCAL_FLOATS, worldProfil
 export {
   capsuleMass,
   CHAIN_GRAVITY,
+  CHAIN_AXIAL_INERTIA,
   CHAIN_MASS_RATIO,
   ChainRig,
   type ChainColliderDef,
