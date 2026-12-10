@@ -340,12 +340,27 @@ export function buildRagdollSpec(
       };
       const o1 = offset(0.15, 0.45);
       const o2 = offset(0.55, 0.85);
-      const axisAt = (t: number) => pos.clone().addScaledVector(dir, t * len).add(o1.clone().lerp(o2, (t - 0.3) / 0.4));
-      const d: number[] = [];
-      for (const p of P) {
-        const t = p.clone().sub(pos).dot(dir) / len;
-        if (t > 0.2 && t < 0.8) d.push(p.distanceTo(axisAt(t)));
-      }
+      const along = (o: THREE.Vector3, q: THREE.Vector3) => (t: number) => pos.clone().addScaledVector(dir, t * len).add(o.clone().lerp(q, (t - 0.3) / 0.4));
+      const distances = (axisAt: (t: number) => THREE.Vector3) => {
+        const d: number[] = [];
+        for (const p of P) {
+          const t = p.clone().sub(pos).dot(dir) / len;
+          if (t > 0.2 && t < 0.8) d.push(p.distanceTo(axisAt(t)));
+        }
+        return d;
+      };
+      // The centroid axis is kept where it fits a cylinder better than the bone line (a smaller interquartile spread
+      // of the skin distances): loose sleeves or a lopsided cross-section can pull a centroid off the limb.
+      const zero = new THREE.Vector3();
+      const boneLine = along(zero, zero);
+      const centred = along(o1, o2);
+      const spread = (d: number[]) => pct(d, 0.75) - pct(d, 0.25);
+      const dBone = distances(boneLine);
+      const dCentred = distances(centred);
+      const useCentred = spread(dCentred) < spread(dBone);
+      const axisAt = useCentred ? centred : boneLine;
+      const d = useCentred ? dCentred : dBone;
+      if (useCentred) notes.push("centroid-axis");
       radius = THREE.MathUtils.clamp(pct(d, 0.5), 0.015 * s16, 0.3 * len);
       if (!Number.isFinite(radius)) {
         radius = 0.12 * len;
@@ -391,31 +406,23 @@ export function buildRagdollSpec(
       c1 = toLocal(at(heel));
       c2 = toLocal(at(toe));
     } else {
-      // Head: the skull. The cranium (the vertices above the face's lower half) gives the centre, from the middle of
-      // its robust extents across and front to back, and the radius, the median distance of its surface from that
-      // centre, with the crown on top; the face, a chin and the neck do not pull it forward or down. The capsule spans
-      // the skull's lower half to its centre (the head's mass sits there; the neck is covered by the chest below).
+      // Head: the skull. Radius from the head's robust width; centre from the middle of the cranium's robust extents
+      // (the vertices above the face's lower half) across and front to back, with the crown on top: the face, a chin
+      // and the neck do not pull it forward or down. The capsule spans the neck base to that centre.
       const headPts = P.length ? P : [pos.clone().addScaledVector(UP, 0.12 * height)];
       if (!P.length) notes.push("no-verts");
       const lat = headPts.map((p) => p.dot(L));
       const top = pct(headPts.map((p) => p.y), 0.99);
       crownY = Math.max(crownY, pct(headPts.map((p) => p.y), 0.995));
-      const clampR = (r: number) => THREE.MathUtils.clamp(r, 0.05 * s16, 0.14 * s16);
-      radius = clampR((0.9 * (pct(lat, 0.95) - pct(lat, 0.05))) / 2);
-      let headC = new THREE.Vector3();
-      for (let pass = 0; pass < 3; pass++) {
-        const cranium = headPts.filter((p) => p.y > top - 1.4 * radius);
-        const src = cranium.length >= 30 ? cranium : headPts;
-        headC = L.clone()
-          .multiplyScalar(mid(src.map((p) => p.dot(L)), 0.03))
-          .addScaledVector(F, mid(src.map((p) => p.dot(F)), 0.03))
-          .setY(top - radius);
-        const r = pct(src.map((p) => p.distanceTo(headC)), 0.5);
-        if (Number.isFinite(r)) radius = clampR(r);
-        headC.setY(top - radius);
-      }
+      radius = THREE.MathUtils.clamp((0.9 * (pct(lat, 0.95) - pct(lat, 0.05))) / 2, 0.05 * s16, 0.14 * s16);
+      const cranium = headPts.filter((p) => p.y > top - 1.4 * radius);
+      const src = cranium.length >= 30 ? cranium : headPts;
+      const headC = L.clone()
+        .multiplyScalar(mid(src.map((p) => p.dot(L)), 0.05))
+        .addScaledVector(F, mid(src.map((p) => p.dot(F)), 0.05))
+        .setY(top - radius);
       c2 = toLocal(headC);
-      c1 = toLocal(headC.clone().addScaledVector(UP, -Math.min(0.5 * radius, Math.max(0, headC.y - pos.y))));
+      c1 = toLocal(pos.clone().addScaledVector(UP, Math.min(0.5 * radius, Math.max(0, headC.y - pos.y))));
     }
     const share = row.name === "spine" && !rows.some((r) => r.name === "chest") ? DE_LEVA.spine! + DE_LEVA.chest! : DE_LEVA[row.name.replace(/[LR]$/, "")]!;
     return { name: row.name, bone: row.bone, kind: row.kind, side: row.side, fold: row.fold.filter(has), parentIndex: -1, position: pos, quaternion: quat, c1, c2, radius, massShare: share, points: P.length, notes };

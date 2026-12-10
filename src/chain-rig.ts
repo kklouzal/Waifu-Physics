@@ -84,9 +84,12 @@ export interface ChainLinkParams {
 export interface ChainDef {
   /** The bone the chain hangs from (animated). */
   parent: THREE.Object3D;
-  /** Link bones, root first; each is the parent of the next. */
+  /**
+   * Link bones, root first; each is the parent of the next, directly or through static nodes that are not bones
+   * (an exported rig's basis nodes holding the lower bone's rest offset and rotation).
+   */
   bones: readonly THREE.Object3D[];
-  /** Rest local rotation per bone (the spring target). */
+  /** Rest local rotation per bone (the spring target; relative to its own parent node). */
   restLocal: readonly THREE.Quaternion[];
   /** Tail of the last bone in its local space (local units). */
   tail: THREE.Vector3;
@@ -175,7 +178,10 @@ export interface ChainMetricsWorld {
 
 interface LinkRec {
   bone: THREE.Object3D;
+  /** Rest rotation relative to the parent body (the bone's rest local rotation behind any static nodes). */
   restLocal: THREE.Quaternion;
+  /** Rotation of the static nodes between the parent body's bone and this bone, or null (a direct child). */
+  via: THREE.Quaternion | null;
   /** Body index in the set, and the parent's. */
   body: number;
   parent: number;
@@ -332,12 +338,8 @@ export class ChainRig {
     this.prevLocal = new Float32Array(n * LOCAL_FLOATS);
     this.curLocal = new Float32Array(n * LOCAL_FLOATS);
     this.states = new Float32Array(Math.max(n, this.drivers.length) * BODY_STATE_FLOATS);
-    this.links.forEach((l, i) => {
-      // Before the first step, the shown pose (the bones as they were at build).
-      for (const buffer of [this.prevLocal, this.curLocal]) {
-        buffer.set([l.bone.quaternion.x, l.bone.quaternion.y, l.bone.quaternion.z, l.bone.quaternion.w, 1], i * LOCAL_FLOATS);
-      }
-    });
+    // Before the first step, the shown pose (the bones as they were at build).
+    this.links.forEach((l, i) => this.setShown(l, i));
     this.resets = 1;
   }
 
@@ -372,18 +374,26 @@ export class ChainRig {
     for (let j = 0; j < n; j++) {
       const bone = chain.bones[j]!;
       const p = chain.links[j]!;
-      if (bone.parent !== (j === 0 ? chain.parent : chain.bones[j - 1])) throw new Error(`chain rig: ${bone.name} is not the child of the previous chain bone`);
-      bone.updateWorldMatrix(false, false);
+      const above = j === 0 ? chain.parent : chain.bones[j - 1]!;
+      for (let node = bone.parent; node !== above; node = node.parent) {
+        if (!node || (node as THREE.Bone).isBone) throw new Error(`chain rig: ${bone.name} is not linked below the previous chain bone`);
+      }
+      bone.updateWorldMatrix(true, false);
       const s = worldScale(bone);
-      const tailLocal = j + 1 < n ? chain.bones[j + 1]!.position : chain.tail;
-      const length = tailLocal.length() * s;
+      // Offsets from world matrices (scale stripped, metres): the same as the local position for a direct child, and
+      // through the static nodes otherwise.
+      const tail = j + 1 < n ? relativeFrame(bone, chain.bones[j + 1]!).position : chain.tail.clone().multiplyScalar(s);
+      const length = tail.length();
       if (!(length > 1e-4) || !(p.radius > 0)) throw new Error(`chain rig: ${bone.name} has no length or radius`);
-      const dir = tailLocal.clone().normalize();
+      const dir = tail.clone().normalize();
       const radius = Math.min(p.radius, 0.5 * length);
       const c1 = dir.clone().multiplyScalar(radius);
       const c2 = dir.clone().multiplyScalar(Math.max(radius, length - radius));
       const own = capsuleMass(c1.distanceTo(c2), radius, p.density);
-      geo.push({ bone, p, s, length, dir, radius, c1, c2, anchorPos: bone.position.clone().multiplyScalar(parentScale), own, mass: own.mass, inertia: own.inertia });
+      const rel = relativeFrame(above, bone);
+      const via = bone.parent === above ? null : rel.quaternion.clone().multiply(bone.quaternion.clone().invert());
+      const restLocal = via ? via.clone().multiply(chain.restLocal[j]!) : chain.restLocal[j]!.clone();
+      geo.push({ bone, p, s, length, dir, radius, c1, c2, anchorPos: bone.parent === above ? bone.position.clone().multiplyScalar(parentScale) : rel.position, via, restLocal, own, mass: own.mass, inertia: own.inertia });
       parentScale = s;
     }
     for (let j = n - 2; j >= 0; j--) {
@@ -392,9 +402,9 @@ export class ChainRig {
     }
     let parentBody = anchor;
     for (let j = 0; j < n; j++) {
-      const { bone, p, length, dir, radius, c1, c2, anchorPos, own, mass, inertia } = geo[j]!;
+      const { bone, p, length, dir, radius, c1, c2, anchorPos, via, restLocal, own, mass, inertia } = geo[j]!;
       const align = new THREE.Quaternion().setFromUnitVectors(Z, dir);
-      const frameA = new THREE.Quaternion().copy(chain.restLocal[j]!).multiply(align);
+      const frameA = new THREE.Quaternion().copy(restLocal).multiply(align);
       writeFrame(bone, frame, 0);
       const force = p.acceleration ? [p.acceleration[0] * mass, p.acceleration[1] * mass, p.acceleration[2] * mass] : null;
       const body = this.set.addLink({
@@ -426,7 +436,8 @@ export class ChainRig {
       });
       this.links.push({
         bone,
-        restLocal: chain.restLocal[j]!.clone(),
+        restLocal,
+        via,
         body,
         parent: parentBody,
         anchor: anchorPos,
@@ -597,6 +608,12 @@ export class ChainRig {
     this.curTime += Math.max(0, dt);
   }
 
+  /** Both interpolation ends of link i at the bone's shown rotation relative to its parent body. */
+  private setShown(l: LinkRec, i: number): void {
+    const q = l.via ? q1.copy(l.via).multiply(l.bone.quaternion) : q1.copy(l.bone.quaternion);
+    for (const buffer of [this.prevLocal, this.curLocal]) buffer.set([q.x, q.y, q.z, q.w, 1], i * LOCAL_FLOATS);
+  }
+
   /** Places drivers and links where the bones are now, at rest relative to them. */
   place(): void {
     const s = this.states;
@@ -613,9 +630,7 @@ export class ChainRig {
     this.prevDriver.set(this.curDriver);
     this.prevTime = this.curTime = this.stepTime;
     this.stepSync = true;
-    this.links.forEach((l, i) => {
-      for (const buffer of [this.prevLocal, this.curLocal]) buffer.set([l.bone.quaternion.x, l.bone.quaternion.y, l.bone.quaternion.z, l.bone.quaternion.w, 1], i * LOCAL_FLOATS);
-    });
+    this.links.forEach((l, i) => this.setShown(l, i));
     this.sampled = true;
     this.resets++;
   }
@@ -697,8 +712,10 @@ export class ChainRig {
         w = aw + (sign * w - aw) * alpha;
       }
       const inv = 1 / Math.hypot(x, y, z, w);
-      const bone = this.links[i]!.bone;
+      const link = this.links[i]!;
+      const bone = link.bone;
       bone.quaternion.set(x * inv, y * inv, z * inv, w * inv);
+      if (link.via) bone.quaternion.premultiply(q1.copy(link.via).invert());
       // Spring-bone solvers (three-vrm) switch matrixAutoUpdate off on their bones and compose the matrix themselves.
       bone.updateMatrix();
     }
@@ -816,6 +833,20 @@ export class ChainRig {
   dispose(): void {
     this.set.dispose();
   }
+}
+
+/** The frame of `to` relative to `from` from their world matrices, scale stripped (position in metres). */
+function relativeFrame(from: THREE.Object3D, to: THREE.Object3D): { position: THREE.Vector3; quaternion: THREE.Quaternion } {
+  from.updateWorldMatrix(true, false);
+  to.updateWorldMatrix(true, false);
+  const pa = new THREE.Vector3();
+  const qa = new THREE.Quaternion();
+  const pb = new THREE.Vector3();
+  const qb = new THREE.Quaternion();
+  from.matrixWorld.decompose(pa, qa, new THREE.Vector3());
+  to.matrixWorld.decompose(pb, qb, new THREE.Vector3());
+  const qaInv = qa.clone().invert();
+  return { position: pb.sub(pa).applyQuaternion(qaInv), quaternion: qaInv.multiply(qb).normalize() };
 }
 
 const mScratch = new THREE.Matrix4();
