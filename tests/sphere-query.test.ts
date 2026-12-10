@@ -94,7 +94,7 @@ test("rotated box: shapePlane gives the true signed distance (oracle) and a cons
   w.dispose();
 });
 
-test("a point that crossed the midplane of a thin slab exits through the face it entered (given where it came from)", async () => {
+test("a point that crossed the midplane of a thin slab, or passed right through it, is behind the face it entered (given where it came from)", async () => {
   const w = (await engine()).createWorld();
   w.addStaticBox([0, 1, 0, 0, 0, 0, 1], [0.5, 0.5, 0.01]); // faces z = -0.01 and +0.01
   const batch = new SphereQueryBatch(1);
@@ -106,6 +106,13 @@ test("a point that crossed the midplane of a thin slab exits through the face it
   const entered = batch.shapePlane(shape, 0, 1, -0.004, plane(), { x: 0.02, y: 1.01, z: 0.05 });
   assert.ok(v(entered).distanceTo(new THREE.Vector3(0, 0, 1)) < 1e-6, "from the front: the front face");
   assert.ok(Math.abs(entered.separation + 0.014) < 1e-6);
+  // Right through it in one step (outside again on the far side): still the face it entered, behind it.
+  const through = batch.shapePlane(shape, 0, 1, -0.03, plane(), { x: 0.02, y: 1.01, z: 0.05 });
+  assert.ok(v(through).distanceTo(new THREE.Vector3(0, 0, 1)) < 1e-6, "passed through from the front: the front face");
+  assert.ok(Math.abs(through.separation + 0.04) < 1e-6);
+  // Around its edge (the path misses the box): the ordinary closest-point plane on the far side.
+  const around = batch.shapePlane(shape, 0.55, 1, -0.03, plane(), { x: 0.55, y: 1, z: 0.05 });
+  assert.ok(around.separation > 0 && Math.abs(around.separation - Math.hypot(0.05, 0.02)) < 1e-6, "missed: the true distance");
   batch.dispose();
   w.dispose();
 });

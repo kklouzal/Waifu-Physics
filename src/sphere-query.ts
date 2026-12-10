@@ -144,7 +144,8 @@ export class SphereQueryBatch {
    * The separating plane of table shape `shape` for the point (x, y, z): through the closest surface point
    * with the normal toward the point; for a point inside, the exit nearest to it, or when `from` (a point
    * known to be outside, e.g. where it was a frame ago) is given, the face it entered through (no tunnelling
-   * through thin boxes). Writes `out` and returns it.
+   * through thin boxes). With `from`, a box the straight path from `from` to the point passed right through
+   * also gives the face entered (negative separation: the point is behind it). Writes `out` and returns it.
    */
   shapePlane(shape: number, x: number, y: number, z: number, out: ContactPlane, from?: { x: number; y: number; z: number }): ContactPlane {
     const s = this.shapes;
@@ -162,7 +163,29 @@ export class SphereQueryBatch {
       const hx = s[o + 11]!, hy = s[o + 12]!, hz = s[o + 13]!;
       const lx = local[0]! - cx, ly = local[1]! - cy, lz = local[2]! - cz;
       const ex = Math.abs(lx) - hx, ey = Math.abs(ly) - hy, ez = Math.abs(lz) - hz;
-      if (ex > 0 || ey > 0 || ez > 0) {
+      const inside = !(ex > 0 || ey > 0 || ez > 0);
+      // The face the segment from `from` (outside) to the point entered the box through, if it did: for a point
+      // inside (no tunnelling through a thin box's midplane) and for a point that passed right through it (a
+      // thin board crossed in one step). -1: none.
+      let axis = -1;
+      let sign = 1;
+      if (haveFrom) {
+        const fx = fromLocal[0]! - cx, fy = fromLocal[1]! - cy, fz = fromLocal[2]! - cz;
+        if (Math.abs(fx) > hx || Math.abs(fy) > hy || Math.abs(fz) > hz) {
+          // Slab test: the segment is inside the box between the latest entry and the earliest exit.
+          slab.enter = -Infinity;
+          slab.exit = Infinity;
+          slab.axis = -1;
+          slabAxis(0, fx, lx, hx);
+          slabAxis(1, fy, ly, hy);
+          slabAxis(2, fz, lz, hz);
+          axis = slab.axis;
+          sign = slab.sign;
+          const enter = slab.enter, exit = slab.exit;
+          if (!(enter <= exit && enter >= 0 && enter <= 1)) axis = -1;
+        }
+      }
+      if (!inside && axis < 0) {
         // Outside: the closest point on the box; the normal from it toward the point.
         const dx = lx - clamp(lx, hx), dy = ly - clamp(ly, hy), dz = lz - clamp(lz, hz);
         sep = Math.hypot(dx, dy, dz);
@@ -171,27 +194,10 @@ export class SphereQueryBatch {
         nz = dz / sep;
         d = nx * (lx - dx + cx) + ny * (ly - dy + cy) + nz * (lz - dz + cz);
       } else {
-        // Inside: the face entered through (slab test along from -> point), else the least penetration.
-        let axis = ex >= ey && ex >= ez ? 0 : ey >= ez ? 1 : 2;
-        let sign = axis === 0 ? Math.sign(lx) || 1 : axis === 1 ? Math.sign(ly) || 1 : Math.sign(lz) || 1;
-        if (haveFrom) {
-          const fx = fromLocal[0]! - cx, fy = fromLocal[1]! - cy, fz = fromLocal[2]! - cz;
-          if (Math.abs(fx) > hx || Math.abs(fy) > hy || Math.abs(fz) > hz) {
-            // The axis whose slab the segment entered last is the face crossed.
-            let latest = -Infinity;
-            const f = [fx, fy, fz], l = [lx, ly, lz], h = [hx, hy, hz];
-            for (let k = 0; k < 3; k++) {
-              const delta = l[k]! - f[k]!;
-              if (Math.abs(f[k]!) <= h[k]!) continue;
-              const side = Math.sign(f[k]!);
-              const t = delta !== 0 ? (side * h[k]! - f[k]!) / delta : -Infinity;
-              if (t > latest) {
-                latest = t;
-                axis = k;
-                sign = side;
-              }
-            }
-          }
+        // Inside, or passed through: the face entered through, else (inside, no history) the least penetration.
+        if (axis < 0) {
+          axis = ex >= ey && ex >= ez ? 0 : ey >= ez ? 1 : 2;
+          sign = axis === 0 ? Math.sign(lx) || 1 : axis === 1 ? Math.sign(ly) || 1 : Math.sign(lz) || 1;
         }
         nx = axis === 0 ? sign : 0;
         ny = axis === 1 ? sign : 0;
@@ -279,4 +285,24 @@ function rotate(x: number, y: number, z: number, w: number, vx: number, vy: numb
 /** v rotated by the inverse of the unit quaternion (x y z w). */
 function toLocal(x: number, y: number, z: number, w: number, vx: number, vy: number, vz: number, out: Float64Array): void {
   rotate(-x, -y, -z, w, vx, vy, vz, out);
+}
+
+/** Slab-test state of shapePlane's swept box check (module scratch: no allocation per call). */
+const slab = { enter: -Infinity, exit: Infinity, axis: -1, sign: 1 };
+
+/** One axis of the slab test of the segment f -> l (box-centred, one coordinate) against the slab |x| <= h. */
+function slabAxis(k: number, f: number, l: number, h: number): void {
+  const delta = l - f;
+  if (delta === 0) {
+    if (Math.abs(f) > h) slab.exit = -Infinity;
+    return;
+  }
+  const a = (-h - f) / delta, b = (h - f) / delta;
+  const near = Math.min(a, b);
+  if (near > slab.enter) {
+    slab.enter = near;
+    slab.axis = k;
+    slab.sign = Math.sign(f) || 1;
+  }
+  slab.exit = Math.min(slab.exit, Math.max(a, b));
 }
