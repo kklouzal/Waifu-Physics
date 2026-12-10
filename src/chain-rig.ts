@@ -116,12 +116,6 @@ export interface ChainFeel {
 export interface ChainRigOptions {
   /** A root jump beyond this (m) between frames is a teleport: chains are placed rigidly. Default 0.6. */
   teleportDistance?: number;
-  /**
-   * Holding (the rig's sleep): a chain whose links have settled relative to their parents, and whose anchor moves
-   * gently enough that the simulation would deviate from riding rigidly by less than this (m), stops simulating
-   * and rides its anchor rigidly until the estimate exceeds it (or something touches it). 0 disables. Default 0.003.
-   */
-  holdTolerance?: number;
   feel?: ChainFeel;
   /** Caps on the engine drive (stability with few substeps): spring hertz and damping ratio. Default none. */
   maxHertz?: number;
@@ -191,24 +185,6 @@ interface LinkRec {
   gravityScale: number;
 }
 
-interface ChainRec {
-  /** First link (index into links) and count; anchor driver; total length (m). */
-  link: number;
-  count: number;
-  anchor: number;
-  length: number;
-  /** Slowest joint mode (rad^2/s^2), largest drag (1/s) and gravity (m/s^2) at the current feel. */
-  omega2: number;
-  drag: number;
-  gravity: number;
-  held: boolean;
-  /** Time (s) the chain has been settled. */
-  settle: number;
-  /** Anchor rotation and velocity when the hold began. */
-  holdQ: THREE.Quaternion;
-  holdV: THREE.Vector3;
-}
-
 interface DriverRec {
   bone: THREE.Object3D;
   c1: THREE.Vector3 | null;
@@ -224,14 +200,6 @@ const q1 = new THREE.Quaternion();
 const q2 = new THREE.Quaternion();
 const s1 = new THREE.Vector3();
 const Z = new THREE.Vector3(0, 0, 1);
-/**
- * A chain is settled when no joint turns faster than this relative to its parent (rad/s; idle breathing and sway
- * keep light chains moving at 0.1-0.5 rad/s with sub-millimetre amplitude, which the deviation estimate covers) ...
- */
-const HOLD_SPEED = 0.6;
-/** ... for this long (s). */
-const HOLD_AFTER_S = 0.5;
-
 /** Capsule mass and transverse inertia about its centre (cylinder plus two hemispheres). */
 export function capsuleMass(length: number, radius: number, density: number): { mass: number; inertia: number } {
   const h = length;
@@ -278,23 +246,9 @@ export class ChainRig {
   private readonly states: Float32Array;
   private readonly teleport: number;
   private feelNow: ChainFeel;
-  private maxHertz: number;
+  private readonly maxHertz: number;
   private readonly maxZeta: number;
   private sampled = false;
-  private stepped = 0;
-  private readonly holdTolerance: number;
-  private readonly chainRecs: ChainRec[] = [];
-  /** Driver velocities and accelerations (per driver: linear v, angular w; magnitudes of a and alpha) from sample(). */
-  private readonly driverV: Float32Array;
-  private readonly driverW: Float32Array;
-  private readonly driverA: Float32Array;
-  private kinematicsValid = false;
-  /** Chains held now. */
-  held = 0;
-  /** Hold and release events (diagnostics). */
-  holds = 0;
-  holdsRefused = 0;
-  releases = 0;
   awake = 0;
   /** Placements (build and teleports). */
   resets = 0;
@@ -310,7 +264,6 @@ export class ChainRig {
     this.feelNow = { ...(options.feel ?? { stiffness: 1, damping: 1, gravity: 0 }) };
     this.maxHertz = options.maxHertz ?? Infinity;
     this.maxZeta = options.maxDampingRatio ?? Infinity;
-    this.holdTolerance = options.holdTolerance ?? 0.003;
     for (const chain of chains) chain.parent.updateWorldMatrix(true, false);
     // Drivers: one anchor per distinct chain parent, then the colliders.
     const anchorOf = new Map<THREE.Object3D, number>();
@@ -351,9 +304,6 @@ export class ChainRig {
     this.prevLocal = new Float32Array(n * LOCAL_FLOATS);
     this.curLocal = new Float32Array(n * LOCAL_FLOATS);
     this.states = new Float32Array(Math.max(n, this.drivers.length) * BODY_STATE_FLOATS);
-    this.driverV = new Float32Array(this.drivers.length * 3);
-    this.driverW = new Float32Array(this.drivers.length * 3);
-    this.driverA = new Float32Array(this.drivers.length * 2);
     this.links.forEach((l, i) => {
       // Before the first step, the shown pose (the bones as they were at build).
       for (const buffer of [this.prevLocal, this.curLocal]) {
@@ -388,7 +338,6 @@ export class ChainRig {
   private addChain(chain: ChainDef, anchor: number, frame: Float32Array): void {
     const n = chain.bones.length;
     if (chain.restLocal.length !== n || chain.links.length !== n) throw new Error("chain rig: bones, rest rotations and link params differ in length");
-    this.chainRecs.push({ link: this.links.length, count: n, anchor, length: 0, omega2: 0, drag: 0, gravity: 0, held: false, settle: 0, holdQ: new THREE.Quaternion(), holdV: new THREE.Vector3() });
     let parentBody = anchor;
     let parentScale = worldScale(chain.parent);
     for (let j = 0; j < n; j++) {
@@ -458,7 +407,6 @@ export class ChainRig {
         gravityScale: p.gravityScale
       });
       for (const other of p.ignore ?? []) this.set.ignore(body, other);
-      this.chainRecs.at(-1)!.length += length;
       parentBody = body;
       parentScale = s;
     }
@@ -536,34 +484,12 @@ export class ChainRig {
       this.drives[d + 4] = l.gravityScale + gravity * (1 - l.gravityScale);
     });
     if (this.links.length) this.set.tune(this.firstLink, this.links.length, this.drives);
-    for (const c of this.chainRecs) {
-      c.omega2 = Infinity;
-      c.drag = 0;
-      c.gravity = 0;
-      for (let i = c.link; i < c.link + c.count; i++) {
-        const l = this.links[i]!;
-        c.omega2 = Math.min(c.omega2, (ChainRig.stiffness(l, gravity) * stiffness) / l.inertiaSub);
-        c.drag = Math.max(c.drag, this.drives[DRIVE_TUNE_FLOATS * i + 2]!);
-        c.gravity = Math.max(c.gravity, CHAIN_GRAVITY * this.drives[DRIVE_TUNE_FLOATS * i + 4]!);
-      }
-    }
   }
 
   /** Live feel multipliers (owner-tunable): stiffness and damping scale every joint's drive. */
   setFeel(feel: ChainFeel): void {
     if (!(feel.stiffness >= 0) || !(feel.damping >= 0) || !(feel.gravity >= 0 && feel.gravity <= 1)) throw new Error(`chain rig: invalid feel ${JSON.stringify(feel)}`);
     this.feelNow = { ...feel };
-    this.applyFeel();
-  }
-
-  /**
-   * The spring hertz cap (stability with the world's substeps: a quarter of the substep rate, as Box3D clamps its own
-   * joint constraints); re-tunes when it changes.
-   */
-  setMaxHertz(hertz: number): void {
-    if (!(hertz > 0)) throw new Error(`chain rig: invalid hertz cap ${hertz}`);
-    if (hertz === this.maxHertz) return;
-    this.maxHertz = hertz;
     this.applyFeel();
   }
 
@@ -598,10 +524,9 @@ export class ChainRig {
   }
 
   /**
-   * Frame start: reads the driver bones (world matrices must be current for them). A driver jump beyond the
-   * teleport distance (or the first sample) places every chain rigidly where the bones are. `dt` (s) since the
-   * last sample measures the drivers' velocities and accelerations, which release held chains that the motion
-   * would move (0: not measured this frame).
+   * Frame start: reads the driver bones (world matrices must be current for them), timestamped `dt` (s) after the
+   * previous sample. A driver jump beyond the teleport distance (or the first sample) places every chain rigidly
+   * where the bones are.
    */
   sample(dt = 0): void {
     const next = this.nextDriver;
@@ -611,7 +536,6 @@ export class ChainRig {
       this.prevDriver.set(next);
       this.prevTime = this.curTime = this.stepTime;
       this.sampled = true;
-      this.kinematicsValid = false;
       return;
     }
     for (let i = 0; i < this.drivers.length; i++) {
@@ -626,96 +550,10 @@ export class ChainRig {
     this.curDriver.set(next);
     this.prevTime = this.curTime;
     this.curTime += Math.max(0, dt);
-    if (dt > 0) this.measureDrivers(dt);
-    if (this.held === 0) return;
-    for (const c of this.chainRecs) {
-      if (!c.held) continue;
-      if (this.deviation(c, true) > this.holdTolerance) this.releaseChain(c);
-    }
-  }
-
-  /** Driver velocities (finite differences of the sampled frames) and acceleration magnitudes. */
-  private measureDrivers(dt: number): void {
-    const a = this.prevDriver;
-    const b = this.curDriver;
-    for (let i = 0; i < this.drivers.length; i++) {
-      const f = i * FRAME_FLOATS;
-      const k = i * 3;
-      const vx = (b[f]! - a[f]!) / dt;
-      const vy = (b[f + 1]! - a[f + 1]!) / dt;
-      const vz = (b[f + 2]! - a[f + 2]!) / dt;
-      // w = 2 (q_b - q_a) conj(q_a) / dt (shortest arc).
-      q1.set(a[f + 3]!, a[f + 4]!, a[f + 5]!, a[f + 6]!);
-      q2.set(b[f + 3]!, b[f + 4]!, b[f + 5]!, b[f + 6]!);
-      if (q1.dot(q2) < 0) q2.set(-q2.x, -q2.y, -q2.z, -q2.w);
-      const dq = q2.set(q2.x - q1.x, q2.y - q1.y, q2.z - q1.z, q2.w - q1.w).multiply(q1.invert());
-      const wx = (2 * dq.x) / dt;
-      const wy = (2 * dq.y) / dt;
-      const wz = (2 * dq.z) / dt;
-      if (this.kinematicsValid) {
-        this.driverA[2 * i] = Math.hypot(vx - this.driverV[k]!, vy - this.driverV[k + 1]!, vz - this.driverV[k + 2]!) / dt;
-        this.driverA[2 * i + 1] = Math.hypot(wx - this.driverW[k]!, wy - this.driverW[k + 1]!, wz - this.driverW[k + 2]!) / dt;
-      } else {
-        this.driverA[2 * i] = 0;
-        this.driverA[2 * i + 1] = 0;
-      }
-      this.driverV[k] = vx;
-      this.driverV[k + 1] = vy;
-      this.driverV[k + 2] = vz;
-      this.driverW[k] = wx;
-      this.driverW[k + 1] = wy;
-      this.driverW[k + 2] = wz;
-    }
-    this.kinematicsValid = true;
-  }
-
-  /**
-   * How far (m) the chain's free motion would deviate from riding its anchor rigidly: the anchor's linear and
-   * angular acceleration, and (held: since the hold began) its velocity change against the air drag and its turn
-   * against gravity, over the chain's slowest joint mode.
-   */
-  private deviation(c: ChainRec, sinceHold: boolean): number {
-    const i = c.anchor;
-    let load = this.driverA[2 * i]! + this.driverA[2 * i + 1]! * c.length;
-    if (sinceHold) {
-      const k = i * 3;
-      load += c.drag * Math.hypot(this.driverV[k]! - c.holdV.x, this.driverV[k + 1]! - c.holdV.y, this.driverV[k + 2]! - c.holdV.z);
-      const f = i * FRAME_FLOATS;
-      q1.set(this.curDriver[f + 3]!, this.curDriver[f + 4]!, this.curDriver[f + 5]!, this.curDriver[f + 6]!);
-      load += c.gravity * Math.sin(Math.min(Math.PI / 2, q1.angleTo(c.holdQ)));
-    }
-    return c.omega2 > 0 ? load / c.omega2 : Infinity;
-  }
-
-  private holdChain(c: ChainRec): void {
-    const f = c.anchor * FRAME_FLOATS;
-    c.holdQ.set(this.curDriver[f + 3]!, this.curDriver[f + 4]!, this.curDriver[f + 5]!, this.curDriver[f + 6]!);
-    const k = c.anchor * 3;
-    c.holdV.set(this.driverV[k]!, this.driverV[k + 1]!, this.driverV[k + 2]!);
-    if (!this.set.hold(this.firstLink + c.link, c.count)) {
-      // Touching something that moves: settle again before the next try.
-      c.settle = 0;
-      this.holdsRefused++;
-      return;
-    }
-    c.held = true;
-    c.settle = 0;
-    this.held++;
-    this.holds++;
-  }
-
-  private releaseChain(c: ChainRec): void {
-    this.set.release(this.firstLink + c.link, c.count);
-    c.held = false;
-    c.settle = 0;
-    this.held--;
-    this.releases++;
   }
 
   /** Places drivers and links where the bones are now, at rest relative to them. */
   place(): void {
-    for (const c of this.chainRecs) if (c.held) this.releaseChain(c);
-    this.kinematicsValid = false;
     const s = this.states;
     s.fill(0);
     for (let i = 0; i < this.drivers.length; i++) writeFrame(this.drivers[i]!.bone, s, i * BODY_STATE_FLOATS);
@@ -774,38 +612,12 @@ export class ChainRig {
       o[f + 6] = q1.w;
     }
     this.set.track(0, this.drivers.length, o, dt);
-    if (this.held > 0) this.set.follow();
   }
 
   /** After a world step: the links' local rotations (one call). */
-  postStep(dt: number): void {
+  postStep(): void {
     this.prevLocal.set(this.curLocal);
     this.awake = this.links.length ? this.set.readLocal(this.firstLink, this.links.length, this.curLocal) : 0;
-    this.stepped++;
-    if (!(this.holdTolerance > 0)) return;
-    const a = this.prevLocal;
-    const b = this.curLocal;
-    for (const c of this.chainRecs) {
-      if (c.held) {
-        // Something touched it: the engine woke it (rd_chains_follow released it).
-        if (b[c.link * LOCAL_FLOATS + 4]! > 0) {
-          c.held = false;
-          c.settle = 0;
-          this.held--;
-          this.releases++;
-        }
-        continue;
-      }
-      // Settled: every joint turning slower than HOLD_SPEED relative to its parent, the anchor gentle.
-      let still = this.kinematicsValid && this.deviation(c, false) < 0.5 * this.holdTolerance;
-      for (let i = c.link; still && i < c.link + c.count; i++) {
-        const o = i * LOCAL_FLOATS;
-        const dot = Math.abs(a[o]! * b[o]! + a[o + 1]! * b[o + 1]! + a[o + 2]! * b[o + 2]! + a[o + 3]! * b[o + 3]!);
-        if (2 * Math.acos(Math.min(1, dot)) > HOLD_SPEED * dt) still = false;
-      }
-      c.settle = still ? c.settle + dt : 0;
-      if (c.settle >= HOLD_AFTER_S) this.holdChain(c);
-    }
   }
 
   /** Writes the bones' local rotations (and local matrices), interpolated at alpha (0..1) between the last two steps. */

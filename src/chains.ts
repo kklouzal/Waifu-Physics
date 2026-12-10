@@ -234,25 +234,6 @@ export class ChainSet {
     this.check("chains set", e.call("rd_chains_set", this.handle, first, count));
   }
 
-  /**
-   * Holds links [first, first + count) (whole chains, parents first): each keeps its rotation relative to its parent,
-   * stops simulating (its island sleeps) and is carried rigidly by follow(). False (not held) while a link touches a
-   * body that can move.
-   */
-  hold(first: number, count: number): boolean {
-    return this.check("chains hold", this.live().call("rd_chains_hold", this.handle, first, count)) === 0;
-  }
-
-  /** Carries held links with their parents (call after track); returns how many the engine woke (released). */
-  follow(): number {
-    return this.check("chains follow", this.live().call("rd_chains_follow", this.handle));
-  }
-
-  /** Releases held links [first, first + count) with their parent's rigid-body velocity. */
-  release(first: number, count: number): void {
-    this.check("chains release", this.live().call("rd_chains_release", this.handle, first, count));
-  }
-
   /** World states (BODY_STATE_FLOATS each) of bodies [first, first + count). */
   read(first: number, count: number, out: Float32Array): void {
     const e = this.live();
