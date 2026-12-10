@@ -1042,46 +1042,61 @@ EMSCRIPTEN_KEEPALIVE int rd_awake_states( rdWorld* w, int first, int count, floa
 }
 
 // ================================================================================================
-// Sphere contact planes (spring-world collision). Section owner: springworld.
+// Sphere contacts (spring-world collision). Section owner: springworld.
 //
-// rd_sphere_planes answers, for a batch of spheres, the separating planes of the world shapes near each
-// one, so that a caller (spring bone tails) can keep points out of the world with half-space constraints.
-// One call per frame per avatar: a single broad-phase AABB query over the union of all spheres collects
-// the candidate shapes once, then each sphere is tested against those candidates only.
+// rd_sphere_query answers, for a batch of spheres (spring bone tails), which world shapes lie near each one,
+// in a form the caller can collide against exactly and cheaply many times while it solves. One call per frame
+// per avatar: a single broad-phase AABB query over the union of all spheres collects the candidate shapes once,
+// then each sphere is tested against those candidates only.
 //
 // Input (RD_SQ_SPHERE_FLOATS per sphere): centre xyz, hit radius, reach, ignore mask.
-// * reach (>= hit radius) is how far from the centre shapes are reported: the hit radius plus the motion
-//   the caller allows before its next query.
-// * ignore mask: bit k set skips the bodies with index ignoreFirst + k (k < 24; a float holding an integer
-//   in [0, 2^24)), e.g. the ragdoll capsules a hair chain is rooted in.
-// Output (1 + 4 * maxPlanes floats per sphere): the plane count, then per plane the unit normal n (pointing
-//   out of the shape, toward the centre) and offset d of the shape's surface plane n.x = d. The shape lies
-//   on the far side (n.x <= d) of every reported plane, so n.x >= d + radius keeps a sphere out of it.
-//   The planes reported are the maxPlanes with the smallest signed distance n.c - d of the centre.
-// Plane per shape type, from the centre c:
-// * sphere / capsule: through the closest surface point, normal along c minus the closest core point;
-// * hull, c outside: through the closest point (GJK), normal toward c (the tangent plane);
-// * hull, c inside or on the surface: the face of least penetration (signed distance <= 0);
-// * other types (mesh, height field, compound) are not reported.
-// Returns the total number of planes written, or an error: RD_ERR_PARAM (count, maxPlanes, radii, reach,
-// mask), RD_ERR_NONFINITE, RD_ERR_FULL (more than RD_SQ_MAX_CANDIDATES shapes near the batch). Everything
-// is validated before any query.
+// * reach (>= hit radius): shapes whose surface lies within this distance of the centre are reported (the hit
+//   radius plus the motion the caller allows before its next query).
+// * ignore mask: bit k set skips the bodies with index ignoreFirst + k (k < 24; a float holding an integer in
+//   [0, 2^24)), e.g. the ragdoll capsules a hair chain is rooted in.
+// Output:
+// * entries, 1 + RD_SQ_ENTRY_FLOATS * maxEntries floats per sphere: the entry count, then per entry
+//   [kind, a, b, c, d], closest shape first (by the centre's signed distance to its surface):
+//   - RD_SQ_ENTRY_SHAPE: a = index into the shape table; the caller computes the contact itself;
+//   - RD_SQ_ENTRY_PLANE: unit normal (a b c) and offset d of a separating plane n.x = d (hulls other than
+//     boxes): the shape lies on its far side, n.x >= d + radius keeps a sphere out. From an outside centre it is
+//     the tangent plane at the closest point (GJK); from an inside centre the face of least penetration.
+// * shapes, RD_SQ_SHAPE_FLOATS per shape referenced: kind, the body's world position xyz and rotation xyzw,
+//   then body-local geometry: sphere (centre xyz, radius), capsule (centre1 xyz, centre2 xyz, radius), box
+//   (centre xyz, half extents xyz; a hull whose six faces are the body axes).
+// Mesh, height field and compound shapes are not reported.
+// Returns the number of shapes in the table, or an error: RD_ERR_PARAM (count, maxEntries, radii, reach,
+// mask, ignoreFirst), RD_ERR_NONFINITE, RD_ERR_FULL (more than RD_SQ_MAX_CANDIDATES shapes near the batch).
+// Everything is validated before any query; the outputs are written only on success.
 // ================================================================================================
 
 #define RD_SQ_SPHERE_FLOATS 6
+#define RD_SQ_ENTRY_FLOATS 5
+#define RD_SQ_SHAPE_FLOATS 16
 #define RD_SQ_MAX_SPHERES 4096
-#define RD_SQ_MAX_PLANES 8
+#define RD_SQ_MAX_ENTRIES 8
 #define RD_SQ_MAX_CANDIDATES 256
 #define RD_SQ_MAX_REACH 100.0f
 #define RD_SQ_IGNORE_BITS 24
+#define RD_SQ_ENTRY_SHAPE 1
+#define RD_SQ_ENTRY_PLANE 2
+#define RD_SQ_SHAPE_SPHERE 1
+#define RD_SQ_SHAPE_CAPSULE 2
+#define RD_SQ_SHAPE_BOX 3
 // A centre within this distance of a hull's surface takes the face plane (the GJK normal degenerates).
 #define RD_SQ_SURFACE_EPSILON 1.0e-4f
 
 typedef struct rdSqCandidate
 {
 	b3ShapeId shape;
+	b3ShapeType type;
 	b3AABB aabb;
-	int body; // body table index, or -1 for a body the shim did not tag
+	b3WorldTransform transform;
+	int body;		 // body table index, or -1 for a body the shim did not tag
+	int box;		 // a hull whose faces are the body axes
+	b3Vec3 boxCentre; // body-local, when box
+	b3Vec3 boxHalf;
+	int table;		 // index in the output shape table, or -1 before its first reference
 } rdSqCandidate;
 
 typedef struct rdSqCollect
@@ -1094,6 +1109,38 @@ typedef struct rdSqCollect
 
 static rdSqCollect rdSqScratch;
 
+// A hull with six faces whose normals are the local axes is a box: its centre and half extents.
+static int rdSqBoxOf( const b3HullData* hull, b3Vec3* centre, b3Vec3* half )
+{
+	if ( hull->faceCount != 6 )
+		return 0;
+	const b3Plane* planes = b3GetHullPlanes( hull );
+	float hi[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX }, lo[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+	int seen = 0;
+	for ( int i = 0; i < 6; ++i )
+	{
+		const float n[3] = { planes[i].normal.x, planes[i].normal.y, planes[i].normal.z };
+		int axis = -1;
+		for ( int k = 0; k < 3; ++k )
+		{
+			if ( fabsf( n[k] ) > 1.0f - 1.0e-5f )
+				axis = k;
+		}
+		if ( axis < 0 )
+			return 0;
+		if ( n[axis] > 0.0f )
+			hi[axis] = planes[i].offset;
+		else
+			lo[axis] = -planes[i].offset;
+		seen |= 1 << ( 2 * axis + ( n[axis] > 0.0f ) );
+	}
+	if ( seen != 63 )
+		return 0;
+	*centre = ( b3Vec3 ){ 0.5f * ( hi[0] + lo[0] ), 0.5f * ( hi[1] + lo[1] ), 0.5f * ( hi[2] + lo[2] ) };
+	*half = ( b3Vec3 ){ 0.5f * ( hi[0] - lo[0] ), 0.5f * ( hi[1] - lo[1] ), 0.5f * ( hi[2] - lo[2] ) };
+	return half->x > 0.0f && half->y > 0.0f && half->z > 0.0f;
+}
+
 static bool rdSqCollectShape( b3ShapeId shapeId, void* context )
 {
 	rdSqCollect* c = (rdSqCollect*)context;
@@ -1105,11 +1152,16 @@ static bool rdSqCollectShape( b3ShapeId shapeId, void* context )
 		c->overflow = 1;
 		return false;
 	}
-	intptr_t tag = (intptr_t)b3Body_GetUserData( b3Shape_GetBody( shapeId ) );
+	b3BodyId bodyId = b3Shape_GetBody( shapeId );
+	intptr_t tag = (intptr_t)b3Body_GetUserData( bodyId );
 	rdSqCandidate* item = c->items + c->count++;
 	item->shape = shapeId;
+	item->type = type;
 	item->aabb = b3Shape_GetAABB( shapeId );
+	item->transform = b3Body_GetTransform( bodyId );
 	item->body = tag > 0 && tag <= c->w->bodyCount ? (int)tag - 1 : -1;
+	item->box = type == b3_hullShape && rdSqBoxOf( b3Shape_GetHull( shapeId ), &item->boxCentre, &item->boxHalf );
+	item->table = -1;
 	return true;
 }
 
@@ -1124,81 +1176,122 @@ static float rdSqRoundPlane( b3Vec3 c, b3Vec3 core, float r, b3Vec3* n, float* d
 	return dist - r;
 }
 
-// Signed distance of c from the candidate's surface and the separating plane; returns 0 when the type has none.
-static int rdSqPlane( const rdSqCandidate* item, b3Vec3 c, b3Vec3* n, float* d, float* sep )
+// Signed distance of c from the candidate's surface, and a separating plane.
+static void rdSqPlane( const rdSqCandidate* item, b3Vec3 c, b3Vec3* n, float* d, float* sep )
 {
-	b3BodyId bodyId = b3Shape_GetBody( item->shape );
-	b3WorldTransform t = b3Body_GetTransform( bodyId );
-	switch ( b3Shape_GetType( item->shape ) )
+	b3WorldTransform t = item->transform;
+	if ( item->type == b3_sphereShape )
 	{
-		case b3_sphereShape:
-		{
-			b3Sphere s = b3Shape_GetSphere( item->shape );
-			*sep = rdSqRoundPlane( c, b3TransformWorldPoint( t, s.center ), s.radius, n, d );
-			return 1;
-		}
-		case b3_capsuleShape:
-		{
-			b3Capsule cap = b3Shape_GetCapsule( item->shape );
-			b3Vec3 a = b3TransformWorldPoint( t, cap.center1 );
-			b3Vec3 b = b3TransformWorldPoint( t, cap.center2 );
-			b3Vec3 ab = b3Sub( b, a );
-			float len2 = b3Dot( ab, ab );
-			float s = len2 > 0.0f ? b3ClampFloat( b3Dot( b3Sub( c, a ), ab ) / len2, 0.0f, 1.0f ) : 0.0f;
-			*sep = rdSqRoundPlane( c, b3MulAdd( a, s, ab ), cap.radius, n, d );
-			return 1;
-		}
-		case b3_hullShape:
-		{
-			const b3HullData* hull = b3Shape_GetHull( item->shape );
-			const b3Plane* planes = b3GetHullPlanes( hull );
-			b3Vec3 local = b3InvTransformWorldPoint( t, c );
-			int best = 0;
-			float bestSep = -FLT_MAX;
-			for ( int i = 0; i < hull->faceCount; ++i )
-			{
-				float s = b3Dot( planes[i].normal, local ) - planes[i].offset;
-				if ( s > bestSep )
-				{
-					bestSep = s;
-					best = i;
-				}
-			}
-			if ( bestSep > RD_SQ_SURFACE_EPSILON )
-			{
-				b3DistanceInput input;
-				input.proxyA = ( b3ShapeProxy ){ b3GetHullPoints( hull ), hull->vertexCount, 0.0f };
-				input.proxyB = ( b3ShapeProxy ){ &local, 1, 0.0f };
-				input.transform = b3Transform_identity;
-				input.useRadii = false;
-				b3SimplexCache cache = { 0 };
-				b3DistanceOutput out = b3ShapeDistance( &input, &cache, NULL, 0 );
-				if ( out.distance > RD_SQ_SURFACE_EPSILON )
-				{
-					b3Vec3 nl = b3MulSV( 1.0f / out.distance, b3Sub( local, out.pointA ) );
-					*n = b3RotateVector( t.q, nl );
-					*d = b3Dot( *n, b3TransformWorldPoint( t, out.pointA ) );
-					*sep = out.distance;
-					return 1;
-				}
-			}
-			// Inside or on the surface: the face of least penetration.
-			*n = b3RotateVector( t.q, planes[best].normal );
-			*d = planes[best].offset + b3Dot( *n, t.p );
-			*sep = bestSep;
-			return 1;
-		}
-		default:
-			return 0;
+		b3Sphere s = b3Shape_GetSphere( item->shape );
+		*sep = rdSqRoundPlane( c, b3TransformWorldPoint( t, s.center ), s.radius, n, d );
+		return;
 	}
+	if ( item->type == b3_capsuleShape )
+	{
+		b3Capsule cap = b3Shape_GetCapsule( item->shape );
+		b3Vec3 a = b3TransformWorldPoint( t, cap.center1 );
+		b3Vec3 b = b3TransformWorldPoint( t, cap.center2 );
+		b3Vec3 ab = b3Sub( b, a );
+		float len2 = b3Dot( ab, ab );
+		float s = len2 > 0.0f ? b3ClampFloat( b3Dot( b3Sub( c, a ), ab ) / len2, 0.0f, 1.0f ) : 0.0f;
+		*sep = rdSqRoundPlane( c, b3MulAdd( a, s, ab ), cap.radius, n, d );
+		return;
+	}
+	const b3HullData* hull = b3Shape_GetHull( item->shape );
+	const b3Plane* planes = b3GetHullPlanes( hull );
+	b3Vec3 local = b3InvTransformWorldPoint( t, c );
+	int best = 0;
+	float bestSep = -FLT_MAX;
+	for ( int i = 0; i < hull->faceCount; ++i )
+	{
+		float s = b3Dot( planes[i].normal, local ) - planes[i].offset;
+		if ( s > bestSep )
+		{
+			bestSep = s;
+			best = i;
+		}
+	}
+	if ( bestSep > RD_SQ_SURFACE_EPSILON )
+	{
+		b3DistanceInput input;
+		input.proxyA = ( b3ShapeProxy ){ b3GetHullPoints( hull ), hull->vertexCount, 0.0f };
+		input.proxyB = ( b3ShapeProxy ){ &local, 1, 0.0f };
+		input.transform = b3Transform_identity;
+		input.useRadii = false;
+		b3SimplexCache cache = { 0 };
+		b3DistanceOutput out = b3ShapeDistance( &input, &cache, NULL, 0 );
+		if ( out.distance > RD_SQ_SURFACE_EPSILON )
+		{
+			b3Vec3 nl = b3MulSV( 1.0f / out.distance, b3Sub( local, out.pointA ) );
+			*n = b3RotateVector( t.q, nl );
+			*d = b3Dot( *n, b3TransformWorldPoint( t, out.pointA ) );
+			*sep = out.distance;
+			return;
+		}
+	}
+	// Inside or on the surface: the face of least penetration.
+	*n = b3RotateVector( t.q, planes[best].normal );
+	*d = planes[best].offset + b3Dot( *n, t.p );
+	*sep = bestSep;
 }
 
-EMSCRIPTEN_KEEPALIVE int rd_sphere_planes( rdWorld* w, int count, const float* spheres, int maxPlanes, int categoryBits, int maskBits,
-										   int ignoreFirst, float* out )
+// Writes the candidate's table record (once) and returns its index.
+static int rdSqTable( rdSqCandidate* item, float* shapes, int* tableCount )
+{
+	if ( item->table >= 0 )
+		return item->table;
+	item->table = ( *tableCount )++;
+	float* o = shapes + RD_SQ_SHAPE_FLOATS * item->table;
+	for ( int i = 0; i < RD_SQ_SHAPE_FLOATS; ++i )
+		o[i] = 0.0f;
+	b3WorldTransform t = item->transform;
+	o[1] = t.p.x;
+	o[2] = t.p.y;
+	o[3] = t.p.z;
+	o[4] = t.q.v.x;
+	o[5] = t.q.v.y;
+	o[6] = t.q.v.z;
+	o[7] = t.q.s;
+	if ( item->type == b3_sphereShape )
+	{
+		b3Sphere s = b3Shape_GetSphere( item->shape );
+		o[0] = RD_SQ_SHAPE_SPHERE;
+		o[8] = s.center.x;
+		o[9] = s.center.y;
+		o[10] = s.center.z;
+		o[11] = s.radius;
+	}
+	else if ( item->type == b3_capsuleShape )
+	{
+		b3Capsule cap = b3Shape_GetCapsule( item->shape );
+		o[0] = RD_SQ_SHAPE_CAPSULE;
+		o[8] = cap.center1.x;
+		o[9] = cap.center1.y;
+		o[10] = cap.center1.z;
+		o[11] = cap.center2.x;
+		o[12] = cap.center2.y;
+		o[13] = cap.center2.z;
+		o[14] = cap.radius;
+	}
+	else
+	{
+		o[0] = RD_SQ_SHAPE_BOX;
+		o[8] = item->boxCentre.x;
+		o[9] = item->boxCentre.y;
+		o[10] = item->boxCentre.z;
+		o[11] = item->boxHalf.x;
+		o[12] = item->boxHalf.y;
+		o[13] = item->boxHalf.z;
+	}
+	return item->table;
+}
+
+EMSCRIPTEN_KEEPALIVE int rd_sphere_query( rdWorld* w, int count, const float* spheres, int maxEntries, int categoryBits, int maskBits,
+										  int ignoreFirst, float* entries, float* shapes )
 {
 	if ( w == NULL )
 		return RD_ERR_STATE;
-	if ( count < 0 || count > RD_SQ_MAX_SPHERES || maxPlanes < 1 || maxPlanes > RD_SQ_MAX_PLANES || ignoreFirst < 0 )
+	if ( count < 0 || count > RD_SQ_MAX_SPHERES || maxEntries < 1 || maxEntries > RD_SQ_MAX_ENTRIES || ignoreFirst < 0 )
 		return RD_ERR_PARAM;
 	if ( count == 0 )
 		return 0;
@@ -1216,9 +1309,6 @@ EMSCRIPTEN_KEEPALIVE int rd_sphere_planes( rdWorld* w, int count, const float* s
 		box.lowerBound = b3Min( box.lowerBound, ( b3Vec3 ){ s[0] - reach, s[1] - reach, s[2] - reach } );
 		box.upperBound = b3Max( box.upperBound, ( b3Vec3 ){ s[0] + reach, s[1] + reach, s[2] + reach } );
 	}
-	int stride = 1 + 4 * maxPlanes;
-	for ( int i = 0; i < count; ++i )
-		out[stride * i] = 0.0f;
 
 	rdSqCollect* c = &rdSqScratch;
 	c->w = w;
@@ -1231,19 +1321,20 @@ EMSCRIPTEN_KEEPALIVE int rd_sphere_planes( rdWorld* w, int count, const float* s
 	if ( c->overflow )
 		return RD_ERR_FULL;
 
-	int total = 0;
+	int stride = 1 + RD_SQ_ENTRY_FLOATS * maxEntries;
+	int tableCount = 0;
 	for ( int i = 0; i < count; ++i )
 	{
 		const float* s = spheres + RD_SQ_SPHERE_FLOATS * i;
 		b3Vec3 centre = { s[0], s[1], s[2] };
 		float reach = s[4];
 		uint32_t ignore = (uint32_t)s[5];
-		float* o = out + stride * i;
-		float seps[RD_SQ_MAX_PLANES];
+		float* o = entries + stride * i;
+		float seps[RD_SQ_MAX_ENTRIES];
 		int n = 0;
 		for ( int k = 0; k < c->count; ++k )
 		{
-			const rdSqCandidate* item = c->items + k;
+			rdSqCandidate* item = c->items + k;
 			int bit = item->body - ignoreFirst;
 			if ( item->body >= 0 && bit >= 0 && bit < RD_SQ_IGNORE_BITS && ( ignore >> bit ) & 1u )
 				continue;
@@ -1253,29 +1344,52 @@ EMSCRIPTEN_KEEPALIVE int rd_sphere_planes( rdWorld* w, int count, const float* s
 				continue;
 			b3Vec3 normal;
 			float d, sep;
-			if ( !rdSqPlane( item, centre, &normal, &d, &sep ) || sep > reach )
+			rdSqPlane( item, centre, &normal, &d, &sep );
+			if ( sep > reach )
 				continue;
-			// Insert by separation, keeping the maxPlanes closest.
-			int at = n < maxPlanes ? n : maxPlanes - 1;
-			if ( n == maxPlanes && sep >= seps[at] )
+			// Insert by separation, keeping the maxEntries closest.
+			int at = n < maxEntries ? n : maxEntries - 1;
+			if ( n == maxEntries && sep >= seps[at] )
 				continue;
 			while ( at > 0 && seps[at - 1] > sep )
 			{
 				seps[at] = seps[at - 1];
-				for ( int f = 0; f < 4; ++f )
-					o[1 + 4 * at + f] = o[1 + 4 * ( at - 1 ) + f];
+				for ( int f = 0; f < RD_SQ_ENTRY_FLOATS; ++f )
+					o[1 + RD_SQ_ENTRY_FLOATS * at + f] = o[1 + RD_SQ_ENTRY_FLOATS * ( at - 1 ) + f];
 				--at;
 			}
 			seps[at] = sep;
-			o[1 + 4 * at] = normal.x;
-			o[2 + 4 * at] = normal.y;
-			o[3 + 4 * at] = normal.z;
-			o[4 + 4 * at] = d;
-			if ( n < maxPlanes )
+			float* e = o + 1 + RD_SQ_ENTRY_FLOATS * at;
+			if ( item->type == b3_hullShape && !item->box )
+			{
+				e[0] = RD_SQ_ENTRY_PLANE;
+				e[1] = normal.x;
+				e[2] = normal.y;
+				e[3] = normal.z;
+				e[4] = d;
+			}
+			else
+			{
+				e[0] = RD_SQ_ENTRY_SHAPE;
+				e[1] = (float)k; // candidate index until the table is written below
+				e[2] = e[3] = e[4] = 0.0f;
+			}
+			if ( n < maxEntries )
 				++n;
 		}
 		o[0] = (float)n;
-		total += n;
 	}
-	return total;
+	// Shape table: the candidates referenced, in first-reference order; entries switch to table indices.
+	for ( int i = 0; i < count; ++i )
+	{
+		float* o = entries + stride * i;
+		int n = (int)o[0];
+		for ( int k = 0; k < n; ++k )
+		{
+			float* e = o + 1 + RD_SQ_ENTRY_FLOATS * k;
+			if ( e[0] == RD_SQ_ENTRY_SHAPE )
+				e[1] = (float)rdSqTable( c->items + (int)e[1], shapes, &tableCount );
+		}
+	}
+	return tableCount;
 }
