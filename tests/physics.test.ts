@@ -8,6 +8,7 @@ import {
   DEFAULT_HIP_RANGE,
   FRAME_FLOATS,
   loadPhysicsEngine,
+  MAX_WORLD_BODIES,
   PhysicsInputError,
   PoseBinding,
   Ragdoll,
@@ -293,7 +294,7 @@ test("pose binding: reading the rest pose gives the body frames; writing them ba
   assert.ok(Math.abs(h.bones.get("hips")!.quaternion.angleTo(before[0]![1]) - 0.2) < 1e-3);
 });
 
-test("worlds are released: build-step-dispose cycles keep memory flat; a full world table is rejected, not reached", async () => {
+test("worlds are released: build-step-dispose cycles keep memory flat; full world and body tables are rejected, not reached", async () => {
   // A fresh engine: the table test below raises this engine's memory high-water mark.
   const e = await loadPhysicsEngine({ simd: () => wasm("box3d.simd.wasm"), scalar: () => wasm("box3d.scalar.wasm") });
   const { spec } = rig();
@@ -316,6 +317,54 @@ test("worlds are released: build-step-dispose cycles keep memory flat; a full wo
   assert.equal(live.length, 128);
   assert.ok(rejected instanceof PhysicsInputError);
   for (const w of live) w.dispose();
-  e.createWorld().dispose();
+  // A world holds MAX_WORLD_BODIES bodies over its life: destroyed ones keep their index.
+  const w = e.createWorld();
+  let added = 0;
+  for (;;) {
+    try {
+      const body = w.addStaticBox([0, -0.5, 0, 0, 0, 0, 1], [1, 0.5, 1]);
+      added++;
+      w.destroyBody(body);
+    } catch (error) {
+      assert.ok(error instanceof PhysicsInputError && error.code === -1);
+      break;
+    }
+  }
+  assert.equal(added, MAX_WORLD_BODIES);
+  w.dispose();
   e.dispose();
+});
+
+test("hip range: a seated thigh (90 deg flexion) is inside the soft ellipse; past flexion, extension or abduction it is not", async () => {
+  const e = await engine();
+  const { spec } = rig();
+  const w = e.createWorld();
+  const frames = restFrames(spec);
+  const rd = new Ragdoll(w, spec, { scale: 1, massKg: 55, frames, kinematic: true });
+  const thigh = spec.index.get("upperLegL" as never)!;
+  const k = spec.joints.findIndex((j) => j.child === thigh);
+  const fwd = spec.axes.forward.clone();
+  const out = spec.axes.left.clone().multiplyScalar(spec.bodies[thigh]!.side);
+  const down = new THREE.Vector3(0, -1, 0);
+  const excessAt = (forwardDeg: number, outwardDeg: number) => {
+    const rad = Math.PI / 180;
+    // Thigh direction: swung forward (negative: back) and outward from hanging straight down.
+    const dir = down.clone().applyAxisAngle(out, -forwardDeg * rad);
+    dir.applyAxisAngle(fwd, outwardDeg * rad * (out.dot(spec.axes.left) > 0 ? -1 : 1));
+    const restQ = new THREE.Quaternion(...frames.subarray(thigh * FRAME_FLOATS + 3, thigh * FRAME_FLOATS + 7));
+    const restDir = new THREE.Vector3(0, 0, 1).applyQuaternion(restQ.clone().multiply(spec.joints[k]!.frameB.quaternion));
+    const q = new THREE.Quaternion().setFromUnitVectors(restDir, dir).multiply(restQ);
+    const states = new Float32Array(spec.bodies.length * BODY_STATE_FLOATS);
+    spec.bodies.forEach((_, i) => states.set(frames.subarray(i * FRAME_FLOATS, (i + 1) * FRAME_FLOATS), i * BODY_STATE_FLOATS));
+    states.set([q.x, q.y, q.z, q.w], thigh * BODY_STATE_FLOATS + 3);
+    rd.teleport(states);
+    return rd.hipExcess(k, DEFAULT_HIP_RANGE);
+  };
+  assert.equal(excessAt(0, 0), 0);
+  assert.equal(excessAt(90, 5), 0, "seated");
+  assert.equal(excessAt(90, -5), 0, "seated, knees together");
+  assert.ok(excessAt(140, 0) > 0.1, "past flexion");
+  assert.ok(excessAt(-40, 0) > 0.4, "past extension");
+  assert.ok(excessAt(0, 65) > 0.2, "past abduction");
+  w.dispose();
 });

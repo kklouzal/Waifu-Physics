@@ -270,9 +270,16 @@ export class Ragdoll {
     // Character axes in world (the spec's axes are root-local).
     f.copy(this.spec.axes.forward).applyQuaternion(this.rotation);
     l.copy(this.spec.axes.left).multiplyScalar(this.spec.bodies[j.child]!.side).applyQuaternion(this.rotation);
-    const down = -d.y;
-    const flex = Math.atan2(d.dot(f), down) / (Math.PI / 180);
-    const abd = Math.atan2(d.dot(l), down) / (Math.PI / 180);
+    // Swing vector: the swing angle from hanging straight down, along its direction in the
+    // (forward, outward) plane. Its components are flexion/extension and abduction/adduction; unlike
+    // angles of each component against "down", they stay bounded when the thigh is horizontal (sitting,
+    // legs out front), where those blow up and stiffened hips well inside their range.
+    const x = d.dot(f);
+    const y = d.dot(l);
+    const swing = Math.acos(Math.min(1, Math.max(-1, -d.y))) / (Math.PI / 180);
+    const h = Math.hypot(x, y);
+    const flex = h > 1e-9 ? (swing * x) / h : swing;
+    const abd = h > 1e-9 ? (swing * y) / h : 0;
     const fx = flex / (flex >= 0 ? range.flexion : range.extension);
     const ax = abd / (abd >= 0 ? range.abduction : range.adduction);
     return Math.max(0, Math.hypot(fx, ax) - 1);

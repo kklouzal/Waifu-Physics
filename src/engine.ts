@@ -40,6 +40,12 @@ export const DRIVE_FLOATS = 6;
 
 const SCRATCH_FLOATS = 4096;
 
+/**
+ * Bodies a world can ever hold (RD_MAX_BODIES in native/rd_box3d.c): a destroyed body keeps its index,
+ * so a world that keeps replacing bodies must be rebuilt before it reaches this.
+ */
+export const MAX_WORLD_BODIES = 64;
+
 export type WasmSource = BufferSource | Response | PromiseLike<Response | BufferSource>;
 
 export interface LoadPhysicsEngineOptions {

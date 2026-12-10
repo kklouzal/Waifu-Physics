@@ -3,6 +3,7 @@ export {
   DRIVE_FLOATS,
   FRAME_FLOATS,
   loadPhysicsEngine,
+  MAX_WORLD_BODIES,
   PhysicsEngine,
   PhysicsInputError,
   PhysicsWorld,
