@@ -13,6 +13,7 @@
 //   crosses the boundary a constant number of times, with no per-frame allocation.
 #include "box3d/box3d.h"
 #include <emscripten/emscripten.h>
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -711,4 +712,243 @@ EMSCRIPTEN_KEEPALIVE int rd_raycast( rdWorld* w, const float* ray, float* out )
 	out[5] = r.normal.z;
 	out[6] = r.fraction;
 	return (int)tag - 1;
+}
+
+// ================================================================================================
+// Sphere contact planes (spring-world collision). Section owner: springworld.
+//
+// rd_sphere_planes answers, for a batch of spheres, the separating planes of the world shapes near each
+// one, so that a caller (spring bone tails) can keep points out of the world with half-space constraints.
+// One call per frame per avatar: a single broad-phase AABB query over the union of all spheres collects
+// the candidate shapes once, then each sphere is tested against those candidates only.
+//
+// Input (RD_SQ_SPHERE_FLOATS per sphere): centre xyz, hit radius, reach, ignore mask.
+// * reach (>= hit radius) is how far from the centre shapes are reported: the hit radius plus the motion
+//   the caller allows before its next query.
+// * ignore mask: bit k set skips the bodies with index ignoreFirst + k (k < 24; a float holding an integer
+//   in [0, 2^24)), e.g. the ragdoll capsules a hair chain is rooted in.
+// Output (1 + 4 * maxPlanes floats per sphere): the plane count, then per plane the unit normal n (pointing
+//   out of the shape, toward the centre) and offset d of the shape's surface plane n.x = d. The shape lies
+//   on the far side (n.x <= d) of every reported plane, so n.x >= d + radius keeps a sphere out of it.
+//   The planes reported are the maxPlanes with the smallest signed distance n.c - d of the centre.
+// Plane per shape type, from the centre c:
+// * sphere / capsule: through the closest surface point, normal along c minus the closest core point;
+// * hull, c outside: through the closest point (GJK), normal toward c (the tangent plane);
+// * hull, c inside or on the surface: the face of least penetration (signed distance <= 0);
+// * other types (mesh, height field, compound) are not reported.
+// Returns the total number of planes written, or an error: RD_ERR_PARAM (count, maxPlanes, radii, reach,
+// mask), RD_ERR_NONFINITE, RD_ERR_FULL (more than RD_SQ_MAX_CANDIDATES shapes near the batch). Everything
+// is validated before any query.
+// ================================================================================================
+
+#define RD_SQ_SPHERE_FLOATS 6
+#define RD_SQ_MAX_SPHERES 4096
+#define RD_SQ_MAX_PLANES 8
+#define RD_SQ_MAX_CANDIDATES 256
+#define RD_SQ_MAX_REACH 100.0f
+#define RD_SQ_IGNORE_BITS 24
+// A centre within this distance of a hull's surface takes the face plane (the GJK normal degenerates).
+#define RD_SQ_SURFACE_EPSILON 1.0e-4f
+
+typedef struct rdSqCandidate
+{
+	b3ShapeId shape;
+	b3AABB aabb;
+	int body; // body table index, or -1 for a body the shim did not tag
+} rdSqCandidate;
+
+typedef struct rdSqCollect
+{
+	rdWorld* w;
+	rdSqCandidate items[RD_SQ_MAX_CANDIDATES];
+	int count;
+	int overflow;
+} rdSqCollect;
+
+static rdSqCollect rdSqScratch;
+
+static bool rdSqCollectShape( b3ShapeId shapeId, void* context )
+{
+	rdSqCollect* c = (rdSqCollect*)context;
+	b3ShapeType type = b3Shape_GetType( shapeId );
+	if ( type != b3_sphereShape && type != b3_capsuleShape && type != b3_hullShape )
+		return true;
+	if ( c->count >= RD_SQ_MAX_CANDIDATES )
+	{
+		c->overflow = 1;
+		return false;
+	}
+	intptr_t tag = (intptr_t)b3Body_GetUserData( b3Shape_GetBody( shapeId ) );
+	rdSqCandidate* item = c->items + c->count++;
+	item->shape = shapeId;
+	item->aabb = b3Shape_GetAABB( shapeId );
+	item->body = tag > 0 && tag <= c->w->bodyCount ? (int)tag - 1 : -1;
+	return true;
+}
+
+// Plane of a sphere of radius r around the world point core (the closest core point of a sphere or capsule).
+static float rdSqRoundPlane( b3Vec3 c, b3Vec3 core, float r, b3Vec3* n, float* d )
+{
+	b3Vec3 v = b3Sub( c, core );
+	float dist = b3Length( v );
+	// On the core (a centre exactly on the axis): any direction separates; up is as good as any.
+	*n = dist > 1.0e-6f ? b3MulSV( 1.0f / dist, v ) : ( b3Vec3 ){ 0.0f, 1.0f, 0.0f };
+	*d = b3Dot( *n, core ) + r;
+	return dist - r;
+}
+
+// Signed distance of c from the candidate's surface and the separating plane; returns 0 when the type has none.
+static int rdSqPlane( const rdSqCandidate* item, b3Vec3 c, b3Vec3* n, float* d, float* sep )
+{
+	b3BodyId bodyId = b3Shape_GetBody( item->shape );
+	b3WorldTransform t = b3Body_GetTransform( bodyId );
+	switch ( b3Shape_GetType( item->shape ) )
+	{
+		case b3_sphereShape:
+		{
+			b3Sphere s = b3Shape_GetSphere( item->shape );
+			*sep = rdSqRoundPlane( c, b3TransformWorldPoint( t, s.center ), s.radius, n, d );
+			return 1;
+		}
+		case b3_capsuleShape:
+		{
+			b3Capsule cap = b3Shape_GetCapsule( item->shape );
+			b3Vec3 a = b3TransformWorldPoint( t, cap.center1 );
+			b3Vec3 b = b3TransformWorldPoint( t, cap.center2 );
+			b3Vec3 ab = b3Sub( b, a );
+			float len2 = b3Dot( ab, ab );
+			float s = len2 > 0.0f ? b3ClampFloat( b3Dot( b3Sub( c, a ), ab ) / len2, 0.0f, 1.0f ) : 0.0f;
+			*sep = rdSqRoundPlane( c, b3MulAdd( a, s, ab ), cap.radius, n, d );
+			return 1;
+		}
+		case b3_hullShape:
+		{
+			const b3HullData* hull = b3Shape_GetHull( item->shape );
+			const b3Plane* planes = b3GetHullPlanes( hull );
+			b3Vec3 local = b3InvTransformWorldPoint( t, c );
+			int best = 0;
+			float bestSep = -FLT_MAX;
+			for ( int i = 0; i < hull->faceCount; ++i )
+			{
+				float s = b3Dot( planes[i].normal, local ) - planes[i].offset;
+				if ( s > bestSep )
+				{
+					bestSep = s;
+					best = i;
+				}
+			}
+			if ( bestSep > RD_SQ_SURFACE_EPSILON )
+			{
+				b3DistanceInput input;
+				input.proxyA = ( b3ShapeProxy ){ b3GetHullPoints( hull ), hull->vertexCount, 0.0f };
+				input.proxyB = ( b3ShapeProxy ){ &local, 1, 0.0f };
+				input.transform = b3Transform_identity;
+				input.useRadii = false;
+				b3SimplexCache cache = { 0 };
+				b3DistanceOutput out = b3ShapeDistance( &input, &cache, NULL, 0 );
+				if ( out.distance > RD_SQ_SURFACE_EPSILON )
+				{
+					b3Vec3 nl = b3MulSV( 1.0f / out.distance, b3Sub( local, out.pointA ) );
+					*n = b3RotateVector( t.q, nl );
+					*d = b3Dot( *n, b3TransformWorldPoint( t, out.pointA ) );
+					*sep = out.distance;
+					return 1;
+				}
+			}
+			// Inside or on the surface: the face of least penetration.
+			*n = b3RotateVector( t.q, planes[best].normal );
+			*d = planes[best].offset + b3Dot( *n, t.p );
+			*sep = bestSep;
+			return 1;
+		}
+		default:
+			return 0;
+	}
+}
+
+EMSCRIPTEN_KEEPALIVE int rd_sphere_planes( rdWorld* w, int count, const float* spheres, int maxPlanes, int categoryBits, int maskBits,
+										   int ignoreFirst, float* out )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( count < 0 || count > RD_SQ_MAX_SPHERES || maxPlanes < 1 || maxPlanes > RD_SQ_MAX_PLANES || ignoreFirst < 0 )
+		return RD_ERR_PARAM;
+	if ( count == 0 )
+		return 0;
+	if ( !allFinite( spheres, RD_SQ_SPHERE_FLOATS * count ) )
+		return RD_ERR_NONFINITE;
+	b3AABB box = { { FLT_MAX, FLT_MAX, FLT_MAX }, { -FLT_MAX, -FLT_MAX, -FLT_MAX } };
+	for ( int i = 0; i < count; ++i )
+	{
+		const float* s = spheres + RD_SQ_SPHERE_FLOATS * i;
+		float hit = s[3], reach = s[4], mask = s[5];
+		if ( !( hit >= 0.0f ) || !( reach >= hit ) || reach > RD_SQ_MAX_REACH )
+			return RD_ERR_PARAM;
+		if ( !( mask >= 0.0f ) || mask >= (float)( 1 << RD_SQ_IGNORE_BITS ) || mask != floorf( mask ) )
+			return RD_ERR_PARAM;
+		box.lowerBound = b3Min( box.lowerBound, ( b3Vec3 ){ s[0] - reach, s[1] - reach, s[2] - reach } );
+		box.upperBound = b3Max( box.upperBound, ( b3Vec3 ){ s[0] + reach, s[1] + reach, s[2] + reach } );
+	}
+	int stride = 1 + 4 * maxPlanes;
+	for ( int i = 0; i < count; ++i )
+		out[stride * i] = 0.0f;
+
+	rdSqCollect* c = &rdSqScratch;
+	c->w = w;
+	c->count = 0;
+	c->overflow = 0;
+	b3QueryFilter filter = b3DefaultQueryFilter();
+	filter.categoryBits = (uint32_t)categoryBits;
+	filter.maskBits = (uint32_t)maskBits;
+	b3World_OverlapAABB( w->id, box, filter, rdSqCollectShape, c );
+	if ( c->overflow )
+		return RD_ERR_FULL;
+
+	int total = 0;
+	for ( int i = 0; i < count; ++i )
+	{
+		const float* s = spheres + RD_SQ_SPHERE_FLOATS * i;
+		b3Vec3 centre = { s[0], s[1], s[2] };
+		float reach = s[4];
+		uint32_t ignore = (uint32_t)s[5];
+		float* o = out + stride * i;
+		float seps[RD_SQ_MAX_PLANES];
+		int n = 0;
+		for ( int k = 0; k < c->count; ++k )
+		{
+			const rdSqCandidate* item = c->items + k;
+			int bit = item->body - ignoreFirst;
+			if ( item->body >= 0 && bit >= 0 && bit < RD_SQ_IGNORE_BITS && ( ignore >> bit ) & 1u )
+				continue;
+			if ( centre.x + reach < item->aabb.lowerBound.x || centre.x - reach > item->aabb.upperBound.x ||
+				 centre.y + reach < item->aabb.lowerBound.y || centre.y - reach > item->aabb.upperBound.y ||
+				 centre.z + reach < item->aabb.lowerBound.z || centre.z - reach > item->aabb.upperBound.z )
+				continue;
+			b3Vec3 normal;
+			float d, sep;
+			if ( !rdSqPlane( item, centre, &normal, &d, &sep ) || sep > reach )
+				continue;
+			// Insert by separation, keeping the maxPlanes closest.
+			int at = n < maxPlanes ? n : maxPlanes - 1;
+			if ( n == maxPlanes && sep >= seps[at] )
+				continue;
+			while ( at > 0 && seps[at - 1] > sep )
+			{
+				seps[at] = seps[at - 1];
+				for ( int f = 0; f < 4; ++f )
+					o[1 + 4 * at + f] = o[1 + 4 * ( at - 1 ) + f];
+				--at;
+			}
+			seps[at] = sep;
+			o[1 + 4 * at] = normal.x;
+			o[2 + 4 * at] = normal.y;
+			o[3 + 4 * at] = normal.z;
+			o[4 + 4 * at] = d;
+			if ( n < maxPlanes )
+				++n;
+		}
+		o[0] = (float)n;
+		total += n;
+	}
+	return total;
 }

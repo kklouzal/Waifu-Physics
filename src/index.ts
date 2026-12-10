@@ -32,3 +32,4 @@ export {
 } from "./humanoid-ragdoll.js";
 export { DEFAULT_HIP_RANGE, GRAVITY, LOAD_FACTOR_CAP, MAX_SPRING_HERTZ, Ragdoll, type GrabOptions, type HipRange, type RagdollOptions } from "./ragdoll.js";
 export { PoseBinding } from "./pose-binding.js";
+export { MAX_QUERY_SPHERES, MAX_SPHERE_PLANES, SPHERE_IGNORE_BITS, SPHERE_QUERY_FLOATS, SpherePlaneBatch, type SpherePlaneFilter } from "./sphere-planes.js";

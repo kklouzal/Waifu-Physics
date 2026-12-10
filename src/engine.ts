@@ -108,6 +108,8 @@ export async function loadPhysicsEngine(options: LoadPhysicsEngineOptions): Prom
 
 export class PhysicsEngine {
   private readonly scratch: number;
+  /** Regions from allocFloats still held (freed with the engine). */
+  private readonly regions = new Set<number>();
   private disposed = false;
   private readonly worlds = new Set<PhysicsWorld>();
 
@@ -172,10 +174,42 @@ export class PhysicsEngine {
     out.set(this.module.HEAPF32.subarray(base, base + count));
   }
 
+  /**
+   * @internal A region of `count` floats in WASM memory for a batch API larger than the scratch region
+   * (sphere-planes.ts); returns its byte pointer. Released by freeFloats or with the engine.
+   */
+  allocFloats(count: number): number {
+    if (this.disposed) throw new Error("waifu-physics: engine disposed");
+    if (!(Number.isInteger(count) && count > 0)) throw new Error(`waifu-physics: invalid region size ${count}`);
+    const pointer = this.module._malloc(count * 4);
+    if (!pointer) throw new Error("waifu-physics: region allocation failed");
+    this.regions.add(pointer);
+    return pointer;
+  }
+
+  /** @internal */
+  freeFloats(pointer: number): void {
+    if (this.disposed || !this.regions.delete(pointer)) return;
+    this.module._free(pointer);
+  }
+
+  /** @internal Copies count floats into a region at its float offset (the heap view is read now: memory may have grown). */
+  writeFloats(pointer: number, values: Float32Array, count: number, offset = 0): void {
+    this.module.HEAPF32.set(values.subarray(0, count), pointer / 4 + offset);
+  }
+
+  /** @internal Copies count floats out of a region. */
+  readFloats(pointer: number, out: Float32Array, count: number): void {
+    const base = pointer / 4;
+    out.set(this.module.HEAPF32.subarray(base, base + count));
+  }
+
   /** Destroys every world and frees the scratch region (the module stays loaded for the page). */
   dispose(): void {
     if (this.disposed) return;
     for (const world of [...this.worlds]) world.dispose();
+    for (const pointer of this.regions) this.module._free(pointer);
+    this.regions.clear();
     this.module._free(this.scratch);
     this.disposed = true;
   }
@@ -227,6 +261,11 @@ export class PhysicsWorld {
 
   get disposed(): boolean {
     return !this.alive;
+  }
+
+  /** @internal The engine and native handle, for batch APIs in their own modules (sphere-planes.ts). */
+  native(): { engine: PhysicsEngine; handle: number } {
+    return { engine: this.live(), handle: this.handle };
   }
 
   private check(operation: string, code: number): number {
