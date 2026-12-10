@@ -157,6 +157,39 @@ export interface BuildRagdollSpecOptions {
   maxVertices?: number;
 }
 
+/**
+ * Calls `visit` with the dominant bone (largest skin weight) and world rest position of skinned vertices of
+ * `meshes`, evenly strided so that at most `maxVertices` are visited in total. The vector is reused.
+ */
+export function forEachSkinnedVertex(meshes: readonly THREE.SkinnedMesh[], maxVertices: number, visit: (bone: THREE.Bone, world: THREE.Vector3) => void): void {
+  const total = meshes.reduce((sum, mesh) => sum + mesh.geometry.attributes.position!.count, 0);
+  const stride = Math.max(1, Math.ceil(total / maxVertices));
+  const v = new THREE.Vector3();
+  for (const mesh of meshes) {
+    const g = mesh.geometry;
+    const si = g.attributes.skinIndex;
+    const sw = g.attributes.skinWeight;
+    if (!si || !sw || !mesh.skeleton) continue;
+    mesh.updateMatrixWorld(true);
+    const count = g.attributes.position!.count;
+    for (let i = 0; i < count; i += stride) {
+      let best = 0;
+      let bestWeight = -1;
+      for (let k = 0; k < 4; k++) {
+        const w = sw.getComponent(i, k);
+        if (w > bestWeight) {
+          bestWeight = w;
+          best = si.getComponent(i, k);
+        }
+      }
+      const bone = mesh.skeleton.bones[best];
+      if (!bone) continue;
+      mesh.getVertexPosition(i, v);
+      visit(bone, v.applyMatrix4(mesh.matrixWorld));
+    }
+  }
+}
+
 function pct(values: readonly number[], p: number): number {
   if (!values.length) return Number.NaN;
   const s = Float64Array.from(values).sort();
@@ -236,36 +269,13 @@ export function buildRagdollSpec(
 
   // Skinned rest-pose vertices by dominant bone (root units).
   const pts = rows.map(() => ({ strict: [] as number[], loose: [] as number[] }));
-  const total = meshes.reduce((sum, mesh) => sum + mesh.geometry.attributes.position!.count, 0);
-  const stride = Math.max(1, Math.ceil(total / (options.maxVertices ?? 120000)));
-  const v = new THREE.Vector3();
-  for (const mesh of meshes) {
-    const g = mesh.geometry;
-    const si = g.attributes.skinIndex;
-    const sw = g.attributes.skinWeight;
-    if (!si || !sw || !mesh.skeleton) continue;
-    mesh.updateMatrixWorld(true);
-    const count = g.attributes.position!.count;
-    for (let i = 0; i < count; i += stride) {
-      let best = 0;
-      let bestWeight = -1;
-      for (let k = 0; k < 4; k++) {
-        const w = sw.getComponent(i, k);
-        if (w > bestWeight) {
-          bestWeight = w;
-          best = si.getComponent(i, k);
-        }
-      }
-      const bone = mesh.skeleton.bones[best];
-      if (!bone) continue;
-      const owner = ownerOf(bone);
-      if (owner.body < 0) continue;
-      mesh.getVertexPosition(i, v);
-      v.applyMatrix4(mesh.matrixWorld).applyMatrix4(toRoot);
-      const bucket = pts[owner.body]!;
-      (owner.strict ? bucket.strict : bucket.loose).push(v.x, v.y, v.z);
-    }
-  }
+  forEachSkinnedVertex(meshes, options.maxVertices ?? 120000, (bone, v) => {
+    const owner = ownerOf(bone);
+    if (owner.body < 0) return;
+    v.applyMatrix4(toRoot);
+    const bucket = pts[owner.body]!;
+    (owner.strict ? bucket.strict : bucket.loose).push(v.x, v.y, v.z);
+  });
   const pointsOf = (i: number, min = 60): THREE.Vector3[] => {
     const bucket = pts[i]!;
     const p = bucket.strict.length / 3 >= min ? bucket.strict : bucket.strict.concat(bucket.loose);

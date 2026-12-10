@@ -952,3 +952,417 @@ EMSCRIPTEN_KEEPALIVE int rd_sphere_planes( rdWorld* w, int count, const float* s
 	}
 	return total;
 }
+
+// ================================================================================================
+// Chains (springbox): articulated secondary-motion chains (hair, skirts, tails) in a world.
+//
+// A chain set owns its own body and joint tables (sized at creation, independent of RD_MAX_BODIES) and
+// an I/O buffer in WASM memory that the binding reads and writes directly, so a step crosses the boundary
+// once to track the drivers and once to read the links back. Bodies are of two kinds:
+// * drivers: kinematic, never sleeping; either bare anchors (a chain root's parent bone) or capsule
+//   colliders (body proxies, authored colliders); moved with rd_chains_track;
+// * links: dynamic capsules, each joined to its parent body (driver or link) by a spherical joint with a
+//   cone and twist limit and a spring toward the rest pose (the joint frames are built so that the rest
+//   pose is the identity relative rotation).
+// Pairs are soft distance joints between links (lateral skirt-panel constraints).
+// Filter bits are per shape (category, mask; 32 bits used). Inputs are validated as elsewhere in this file.
+// ================================================================================================
+
+#define RD_CHAIN_IO_FLOATS 13
+
+typedef struct rdChains
+{
+	rdWorld* world;
+	int capacity;
+	int count;
+	b3BodyId* bodies;
+	unsigned char* isLink;
+	int* parent;
+	b3JointId* joints;
+	float* force;
+	int forceCount;
+	int pairCapacity;
+	int pairCount;
+	b3JointId* pairs;
+	float* io;
+} rdChains;
+
+static int chainOk( const rdChains* c, int first, int count )
+{
+	return c != NULL && first >= 0 && count >= 0 && first + count <= c->count;
+}
+
+// Creates an empty chain set in world w with room for `capacity` bodies and `pairCapacity` pair joints.
+// Returns 0 on invalid input or allocation failure.
+EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int pairCapacity )
+{
+	if ( w == NULL || capacity < 1 || capacity > 4096 || pairCapacity < 0 || pairCapacity > 4096 )
+		return NULL;
+	rdChains* c = calloc( 1, sizeof( rdChains ) );
+	if ( c == NULL )
+		return NULL;
+	c->world = w;
+	c->capacity = capacity;
+	c->pairCapacity = pairCapacity;
+	c->bodies = calloc( (size_t)capacity, sizeof( b3BodyId ) );
+	c->isLink = calloc( (size_t)capacity, 1 );
+	c->parent = calloc( (size_t)capacity, sizeof( int ) );
+	c->joints = calloc( (size_t)capacity, sizeof( b3JointId ) );
+	c->force = calloc( (size_t)capacity * 3, sizeof( float ) );
+	c->pairs = calloc( (size_t)( pairCapacity > 0 ? pairCapacity : 1 ), sizeof( b3JointId ) );
+	c->io = calloc( (size_t)capacity * RD_CHAIN_IO_FLOATS, sizeof( float ) );
+	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io )
+	{
+		free( c->bodies );
+		free( c->isLink );
+		free( c->parent );
+		free( c->joints );
+		free( c->force );
+		free( c->pairs );
+		free( c->io );
+		free( c );
+		return NULL;
+	}
+	return c;
+}
+
+// The set's I/O buffer: capacity * 13 floats. Every rd_chains_* call that takes or returns per-body data
+// uses it, at body index * 13 (frames: 7 floats, states: 13, local rotations: 4, drives: 2).
+EMSCRIPTEN_KEEPALIVE float* rd_chains_io( rdChains* c )
+{
+	return c == NULL ? NULL : c->io;
+}
+
+// Frees the set; with destroyBodies != 0 also destroys its bodies (their joints go with them), which needs the
+// world alive. A destroyed world already took the bodies: pass 0.
+EMSCRIPTEN_KEEPALIVE void rd_chains_destroy( rdChains* c, int destroyBodies )
+{
+	if ( c == NULL )
+		return;
+	for ( int i = c->count - 1; destroyBodies && i >= 0; --i )
+		b3DestroyBody( c->bodies[i] );
+	free( c->bodies );
+	free( c->isLink );
+	free( c->parent );
+	free( c->joints );
+	free( c->force );
+	free( c->pairs );
+	free( c->io );
+	free( c );
+}
+
+static void chainShape( b3BodyId id, const float* cap, float radius, float density, float friction, uint32_t category, uint32_t mask )
+{
+	b3ShapeDef sd = b3DefaultShapeDef();
+	sd.density = density;
+	sd.baseMaterial.friction = friction;
+	sd.filter.categoryBits = category;
+	sd.filter.maskBits = mask;
+	b3Capsule capsule = { { cap[0], cap[1], cap[2] }, { cap[3], cap[4], cap[5] }, radius };
+	b3CreateCapsuleShape( id, &sd, &capsule );
+}
+
+// Adds a kinematic driver at io[0..7) (world frame). params (io[7..15)): c1 xyz, c2 xyz, radius, friction;
+// radius <= 0 makes a bare anchor without a shape. Returns the body index.
+EMSCRIPTEN_KEEPALIVE int rd_chains_add_driver( rdChains* c, uint32_t category, uint32_t mask )
+{
+	if ( c == NULL )
+		return RD_ERR_STATE;
+	if ( c->count >= c->capacity )
+		return RD_ERR_FULL;
+	const float* io = c->io;
+	b3Transform t;
+	int err = readFrame( io, &t );
+	if ( err != 0 )
+		return err;
+	if ( !allFinite( io + 7, 8 ) )
+		return RD_ERR_NONFINITE;
+	float radius = io[13], friction = io[14];
+	if ( friction < 0.0f )
+		return RD_ERR_PARAM;
+	b3BodyDef bd = b3DefaultBodyDef();
+	bd.type = b3_kinematicBody;
+	bd.position = t.p;
+	bd.rotation = t.q;
+	bd.enableSleep = false;
+	b3BodyId id = b3CreateBody( c->world->id, &bd );
+	if ( radius > 0.0f )
+		chainShape( id, io + 7, radius, 1.0f, friction, category, mask );
+	int i = c->count++;
+	c->bodies[i] = id;
+	c->isLink[i] = 0;
+	c->parent[i] = -1;
+	return i;
+}
+
+// Adds a dynamic link joined to body `parent` of this set. io layout (32 floats):
+// [0..7) world frame; [7..13) capsule c1, c2 (body-local); 13 radius; 14 density; 15 friction; 16 linear damping;
+// 17 angular damping; 18 gravity scale; [19..26) joint frame A (parent-local); [26..33) joint frame B (link-local);
+// 33 cone; 34 twist lower; 35 twist upper; 36 spring hertz; 37 spring damping ratio; [38..41) constant world
+// force (N, applied every step while awake); 41 sleep threshold (m/s; <= 0: never sleeps). Returns the index.
+EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t category, uint32_t mask )
+{
+	if ( c == NULL )
+		return RD_ERR_STATE;
+	if ( c->count >= c->capacity )
+		return RD_ERR_FULL;
+	if ( parent < 0 || parent >= c->count )
+		return RD_ERR_INDEX;
+	const float* io = c->io;
+	b3Transform t, fa, fb;
+	int err = readFrame( io, &t );
+	if ( err == 0 )
+		err = readFrame( io + 19, &fa );
+	if ( err == 0 )
+		err = readFrame( io + 26, &fb );
+	if ( err != 0 )
+		return err;
+	if ( !allFinite( io + 7, 12 ) || !allFinite( io + 33, 9 ) )
+		return RD_ERR_NONFINITE;
+	float radius = io[13], density = io[14], friction = io[15], linDamp = io[16], angDamp = io[17];
+	float cone = io[33], twistLo = io[34], twistHi = io[35], hertz = io[36], damping = io[37];
+	if ( !( radius > 0.0f ) || !( density > 0.0f ) || friction < 0.0f || linDamp < 0.0f || angDamp < 0.0f || cone < 0.0f ||
+		 cone > 3.14159265f || twistLo > twistHi || twistLo < -3.1f || twistHi > 3.1f || hertz < 0.0f || damping < 0.0f )
+		return RD_ERR_PARAM;
+	b3BodyDef bd = b3DefaultBodyDef();
+	bd.type = b3_dynamicBody;
+	bd.position = t.p;
+	bd.rotation = t.q;
+	bd.linearDamping = linDamp;
+	bd.angularDamping = angDamp;
+	bd.gravityScale = io[18];
+	bd.enableSleep = io[41] > 0.0f;
+	if ( io[41] > 0.0f )
+		bd.sleepThreshold = io[41];
+	b3BodyId id = b3CreateBody( c->world->id, &bd );
+	chainShape( id, io + 7, radius, density, friction, category, mask );
+
+	b3SphericalJointDef jd = b3DefaultSphericalJointDef();
+	if ( c->world->constraintHertz > 0.0f )
+		jd.base.constraintHertz = c->world->constraintHertz;
+	jd.base.constraintDampingRatio = c->world->constraintDamping;
+	jd.base.bodyIdA = c->bodies[parent];
+	jd.base.bodyIdB = id;
+	jd.base.localFrameA = fa;
+	jd.base.localFrameB = fb;
+	jd.enableConeLimit = cone > 0.0f;
+	jd.coneAngle = cone;
+	jd.enableTwistLimit = true;
+	jd.lowerTwistAngle = twistLo;
+	jd.upperTwistAngle = twistHi;
+	jd.enableSpring = hertz > 0.0f;
+	jd.hertz = hertz;
+	jd.dampingRatio = damping;
+	jd.targetRotation = b3Quat_identity;
+	int i = c->count++;
+	c->bodies[i] = id;
+	c->isLink[i] = 1;
+	c->parent[i] = parent;
+	c->joints[i] = b3CreateSphericalJoint( c->world->id, &jd );
+	c->force[3 * i] = io[38];
+	c->force[3 * i + 1] = io[39];
+	c->force[3 * i + 2] = io[40];
+	if ( io[38] != 0.0f || io[39] != 0.0f || io[40] != 0.0f )
+		c->forceCount++;
+	return i;
+}
+
+// Soft distance joint between links a and b. io: local anchor A xyz, local anchor B xyz, rest length, min length,
+// max length, hertz, damping ratio (11 floats). hertz 0: a rigid limit between min and max only.
+EMSCRIPTEN_KEEPALIVE int rd_chains_add_pair( rdChains* c, int a, int b )
+{
+	if ( c == NULL )
+		return RD_ERR_STATE;
+	if ( c->pairCount >= c->pairCapacity )
+		return RD_ERR_FULL;
+	if ( a < 0 || b < 0 || a >= c->count || b >= c->count || a == b || !c->isLink[a] || !c->isLink[b] )
+		return RD_ERR_INDEX;
+	const float* io = c->io;
+	if ( !allFinite( io, 11 ) )
+		return RD_ERR_NONFINITE;
+	float length = io[6], minLength = io[7], maxLength = io[8], hertz = io[9], damping = io[10];
+	if ( !( length > 0.0f ) || minLength < 0.0f || minLength > length || maxLength < length || hertz < 0.0f || damping < 0.0f )
+		return RD_ERR_PARAM;
+	b3DistanceJointDef jd = b3DefaultDistanceJointDef();
+	jd.base.bodyIdA = c->bodies[a];
+	jd.base.bodyIdB = c->bodies[b];
+	jd.base.localFrameA.p = ( b3Vec3 ){ io[0], io[1], io[2] };
+	jd.base.localFrameB.p = ( b3Vec3 ){ io[3], io[4], io[5] };
+	jd.length = length;
+	jd.enableLimit = true;
+	jd.minLength = minLength;
+	jd.maxLength = maxLength;
+	jd.enableSpring = hertz > 0.0f;
+	jd.hertz = hertz;
+	jd.dampingRatio = damping;
+	c->pairs[c->pairCount] = b3CreateDistanceJoint( c->world->id, &jd );
+	return c->pairCount++;
+}
+
+// Drives of links [first, first + count): io[13 i ..] spring hertz, spring damping ratio, linear damping, angular
+// damping (1/s). Validated first.
+EMSCRIPTEN_KEEPALIVE int rd_chains_tune( rdChains* c, int first, int count )
+{
+	if ( !chainOk( c, first, count ) )
+		return RD_ERR_INDEX;
+	for ( int i = first; i < first + count; ++i )
+	{
+		const float* d = c->io + RD_CHAIN_IO_FLOATS * i;
+		if ( !c->isLink[i] )
+			return RD_ERR_INDEX;
+		if ( !allFinite( d, 4 ) )
+			return RD_ERR_NONFINITE;
+		if ( d[0] < 0.0f || d[1] < 0.0f || d[2] < 0.0f || d[3] < 0.0f )
+			return RD_ERR_PARAM;
+	}
+	for ( int i = first; i < first + count; ++i )
+	{
+		const float* d = c->io + RD_CHAIN_IO_FLOATS * i;
+		b3SphericalJoint_EnableSpring( c->joints[i], d[0] > 0.0f );
+		b3SphericalJoint_SetSpringHertz( c->joints[i], d[0] );
+		b3SphericalJoint_SetSpringDampingRatio( c->joints[i], d[1] );
+		b3Body_SetLinearDamping( c->bodies[i], d[2] );
+		b3Body_SetAngularDamping( c->bodies[i], d[3] );
+	}
+	return 0;
+}
+
+// Moves drivers [first, first + count) toward the frames at io[13 i] over timeStep (with matching velocities),
+// then applies the links' constant forces for the coming step. Validated first.
+EMSCRIPTEN_KEEPALIVE int rd_chains_track( rdChains* c, int first, int count, float timeStep )
+{
+	if ( !chainOk( c, first, count ) )
+		return RD_ERR_INDEX;
+	if ( !( timeStep > 0.0f ) || !finiteScalar( timeStep ) )
+		return RD_ERR_PARAM;
+	for ( int i = first; i < first + count; ++i )
+	{
+		b3Transform t;
+		if ( c->isLink[i] )
+			return RD_ERR_INDEX;
+		int err = readFrame( c->io + RD_CHAIN_IO_FLOATS * i, &t );
+		if ( err != 0 )
+			return err;
+	}
+	for ( int i = first; i < first + count; ++i )
+	{
+		b3Transform t;
+		readFrame( c->io + RD_CHAIN_IO_FLOATS * i, &t );
+		b3WorldTransform target = { t.p, t.q };
+		b3Body_SetTargetTransform( c->bodies[i], target, timeStep, true );
+	}
+	if ( c->forceCount > 0 )
+	{
+		for ( int i = 0; i < c->count; ++i )
+		{
+			const float* f = c->force + 3 * i;
+			if ( f[0] != 0.0f || f[1] != 0.0f || f[2] != 0.0f )
+				b3Body_ApplyForceToCenter( c->bodies[i], ( b3Vec3 ){ f[0], f[1], f[2] }, false );
+		}
+	}
+	return 0;
+}
+
+// Teleports bodies [first, first + count) to the states at io[13 i] (p, q xyzw, v, w) and wakes them.
+EMSCRIPTEN_KEEPALIVE int rd_chains_set( rdChains* c, int first, int count )
+{
+	if ( !chainOk( c, first, count ) )
+		return RD_ERR_INDEX;
+	for ( int i = first; i < first + count; ++i )
+	{
+		const float* s = c->io + RD_CHAIN_IO_FLOATS * i;
+		b3Transform t;
+		int err = readFrame( s, &t );
+		if ( err != 0 )
+			return err;
+		if ( !allFinite( s + 7, 6 ) )
+			return RD_ERR_NONFINITE;
+	}
+	for ( int i = first; i < first + count; ++i )
+	{
+		const float* s = c->io + RD_CHAIN_IO_FLOATS * i;
+		b3Transform t;
+		readFrame( s, &t );
+		b3BodyId id = c->bodies[i];
+		b3Body_SetTransform( id, t.p, t.q );
+		b3Body_SetLinearVelocity( id, ( b3Vec3 ){ s[7], s[8], s[9] } );
+		b3Body_SetAngularVelocity( id, ( b3Vec3 ){ s[10], s[11], s[12] } );
+		if ( c->isLink[i] )
+			b3Body_SetAwake( id, true );
+	}
+	return 0;
+}
+
+static void writeState( b3BodyId id, float* o )
+{
+	b3WorldTransform t = b3Body_GetTransform( id );
+	b3Vec3 v = b3Body_GetLinearVelocity( id );
+	b3Vec3 a = b3Body_GetAngularVelocity( id );
+	o[0] = t.p.x;
+	o[1] = t.p.y;
+	o[2] = t.p.z;
+	o[3] = t.q.v.x;
+	o[4] = t.q.v.y;
+	o[5] = t.q.v.z;
+	o[6] = t.q.s;
+	o[7] = v.x;
+	o[8] = v.y;
+	o[9] = v.z;
+	o[10] = a.x;
+	o[11] = a.y;
+	o[12] = a.z;
+}
+
+// Reads bodies [first, first + count) into io[13 i]: world state (p, q xyzw, v, w).
+EMSCRIPTEN_KEEPALIVE int rd_chains_read( rdChains* c, int first, int count )
+{
+	if ( !chainOk( c, first, count ) )
+		return RD_ERR_INDEX;
+	for ( int i = first; i < first + count; ++i )
+		writeState( c->bodies[i], c->io + RD_CHAIN_IO_FLOATS * i );
+	return 0;
+}
+
+// The pose write-back: for links [first, first + count), io[13 i .. +4) = rotation relative to the parent body
+// (conj(q_parent) q_link, x y z w, positive w), and io[13 i + 4] = 1 when the link is awake, else 0. Returns the
+// number of awake links.
+EMSCRIPTEN_KEEPALIVE int rd_chains_read_local( rdChains* c, int first, int count )
+{
+	if ( !chainOk( c, first, count ) )
+		return RD_ERR_INDEX;
+	int awake = 0;
+	for ( int i = first; i < first + count; ++i )
+	{
+		float* o = c->io + RD_CHAIN_IO_FLOATS * i;
+		if ( !c->isLink[i] )
+		{
+			o[0] = o[1] = o[2] = 0.0f;
+			o[3] = 1.0f;
+			o[4] = 0.0f;
+			continue;
+		}
+		b3Quat qp = b3Body_GetRotation( c->bodies[c->parent[i]] );
+		b3Quat q = b3Body_GetRotation( c->bodies[i] );
+		b3Quat r = b3MulQuat( b3Conjugate( qp ), q );
+		if ( r.s < 0.0f )
+			r = b3NegateQuat( r );
+		o[0] = r.v.x;
+		o[1] = r.v.y;
+		o[2] = r.v.z;
+		o[3] = r.s;
+		int isAwake = b3Body_IsAwake( c->bodies[i] ) ? 1 : 0;
+		o[4] = (float)isAwake;
+		awake += isAwake;
+	}
+	return awake;
+}
+
+// Mass (kg) of each body in [first, first + count) into io[13 i] (0 for drivers).
+EMSCRIPTEN_KEEPALIVE int rd_chains_masses( rdChains* c, int first, int count )
+{
+	if ( !chainOk( c, first, count ) )
+		return RD_ERR_INDEX;
+	for ( int i = first; i < first + count; ++i )
+		c->io[RD_CHAIN_IO_FLOATS * i] = c->isLink[i] ? b3Body_GetMass( c->bodies[i] ) : 0.0f;
+	return 0;
+}
