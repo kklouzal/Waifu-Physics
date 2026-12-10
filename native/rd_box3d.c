@@ -1291,7 +1291,8 @@ EMSCRIPTEN_KEEPALIVE int rd_sphere_planes( rdWorld* w, int count, const float* s
 // * links: dynamic capsules, each joined to its parent body (driver or link) by a spherical joint with a
 //   cone and twist limit and a spring toward the rest pose (the joint frames are built so that the rest
 //   pose is the identity relative rotation).
-// Pairs are soft distance joints between links (lateral skirt-panel constraints).
+// Pairs are soft distance joints between links (lateral skirt-panel constraints) or filter joints between a link
+// and a body of the world's table (rd_chains_ignore).
 // Filter bits are per shape (category, mask; 32 bits used). Inputs are validated as elsewhere in this file.
 // ================================================================================================
 
@@ -1523,6 +1524,23 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_pair( rdChains* c, int a, int b )
 	jd.hertz = hertz;
 	jd.dampingRatio = damping;
 	c->pairs[c->pairCount] = b3CreateDistanceJoint( c->world->id, &jd );
+	return c->pairCount++;
+}
+
+// Disables collision between link `link` of this set and body `body` of the world's own table (a filter joint):
+// a body capsule the link overlaps in its rest pose (a strand rooted inside the head). Uses a pair slot.
+EMSCRIPTEN_KEEPALIVE int rd_chains_ignore( rdChains* c, int link, int body )
+{
+	if ( c == NULL )
+		return RD_ERR_STATE;
+	if ( c->pairCount >= c->pairCapacity )
+		return RD_ERR_FULL;
+	if ( link < 0 || link >= c->count || !c->isLink[link] || !bodyOk( c->world, body ) )
+		return RD_ERR_INDEX;
+	b3FilterJointDef fd = b3DefaultFilterJointDef();
+	fd.base.bodyIdA = c->bodies[link];
+	fd.base.bodyIdB = c->world->bodies[body];
+	c->pairs[c->pairCount] = b3CreateFilterJoint( c->world->id, &fd );
 	return c->pairCount++;
 }
 
