@@ -119,6 +119,9 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   gravity scale) would give it at rest as the chain hung at build, so a chain rests in its styled shape, as classic
   spring bones hold it, and gravity acts on its motion and when the parent turns (she leans or lies down); capped at
   `CHAIN_SAG_COMPENSATION` (0.6 rad) and re-aimed with every feel change (`tune` carries the target rotation).
+- Limit cones off the bone: `ChainLinkParams.coneAxis` (bone rest frame) centres a link's cone (`cone`, half-angle)
+  on another axis than the bone: a cone turned away from the body keeps the link out of it whatever the contacts do
+  (VRChat PhysBones' rotation limits). The joint's frame A carries the cone; the spring target keeps the rest pose.
 - Drive headroom: a joint's spring acts on the rotational mass of the two links it joins and is capped at `maxHertz`.
   A millimetre mount carrying a heavy part (a wing, a bag) would need a spring far above the cap and hang well off its
   pose; links of such joints get the inertia the spring needs at `CHAIN_DRIVE_HEADROOM` (0.8) of the cap, a tiny share

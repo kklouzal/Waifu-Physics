@@ -458,6 +458,27 @@ test("a heavy part on a millimetre mount holds its pose: the joint springs get t
   w.dispose();
 });
 
+test("a limit cone turned off the bone keeps it on one side: rests in its pose, swings away from the body, not into it", async () => {
+  const e = await engine();
+  // One hanging link; its cone (20 deg) is centred 20 deg toward +x off the bone: -x is closed beyond the rest pose.
+  const lean = (push: number, coneAxis: [number, number, number] | null) => {
+    const w = world(e, 16);
+    const c = chain(1, 0.1, [0, -1, 0]);
+    const link = params({ sag: 0.3, cone: (20 * Math.PI) / 180, coneAxis, acceleration: [push, 0, 0], mask: 0 });
+    const rig = new ChainRig(w, [{ parent: c.root, bones: c.bones, restLocal: c.bones.map((b) => b.quaternion.clone()), tail: c.tail, links: [link] }], [], [], { maxHertz: 120 });
+    for (let i = 0; i < 180; i++) step(rig, w, c.root);
+    const tip = c.bones[0]!.localToWorld(c.tail.clone()).sub(c.root.getWorldPosition(new THREE.Vector3()));
+    rig.dispose();
+    w.dispose();
+    return (Math.atan2(tip.x, -tip.y) * 180) / Math.PI;
+  };
+  const off: [number, number, number] = [Math.sin(Math.PI / 9), -Math.cos(Math.PI / 9), 0];
+  assert.ok(Math.abs(lean(0, off)) < 1, `rests in its pose: ${lean(0, off)} deg`);
+  assert.ok(lean(-40, off) > -2, `pushed toward the body: ${lean(-40, off)} deg (the cone's edge is the rest pose)`);
+  assert.ok(lean(40, off) > 30, `pushed away: ${lean(40, off)} deg (up to 40)`);
+  assert.ok(lean(-40, null) < -15, `a centred cone lets it go ${lean(-40, null)} deg toward the body`);
+});
+
 test("a chain linked through static basis nodes (not bones) moves like the same chain of direct children", async () => {
   const e = await engine();
   const tips: THREE.Vector3[][] = [];

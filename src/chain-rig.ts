@@ -83,9 +83,14 @@ export interface ChainLinkParams {
   gravityScale: number;
   /** Extra constant acceleration (m/s^2, world), e.g. an authored non-vertical gravity direction; or null. */
   acceleration: readonly [number, number, number] | null;
-  /** Joint limits (rad): cone about the rest bone direction, symmetric twist about the bone. */
+  /** Joint limits (rad): cone (half-angle) about `coneAxis`, symmetric twist about the bone. */
   cone: number;
   twist: number;
+  /**
+   * The cone's axis in the bone's rest frame (unit; default: the bone itself). A limit cone turned away from the body
+   * keeps the bone out of it whatever the contacts do (as VRChat PhysBones' rotation limits do).
+   */
+  coneAxis?: readonly [number, number, number] | null;
   friction: number;
   category: number;
   mask: number;
@@ -223,8 +228,9 @@ interface LinkRec {
   /** Air drag at feel 1 (1/s). */
   drag: number;
   angularDrag: number;
-  /** Joint frame A in the parent body (the rest relation and the cone axis). */
+  /** Joint frame A in the parent body (its z: the cone axis), and frame B relative to it at rest. */
   frameA: THREE.Quaternion;
+  restRelation: THREE.Quaternion;
   /** Gravity's torque on the joint's subtree at rest under true gravity as she stood at build (N m, joint frame A). */
   gravityTorque: THREE.Vector3;
   /** Stiffness parts (N m/rad): from the frequency, and from the sag limit; and the own gravity scale. */
@@ -516,7 +522,12 @@ export class ChainRig {
     for (let j = 0; j < n; j++) {
       const { bone, p, length, dir, radius, c1, c2, anchorPos, via, restLocal, own, mass, inertia } = geo[j]!;
       const align = new THREE.Quaternion().setFromUnitVectors(Z, dir);
-      const frameA = new THREE.Quaternion().copy(restLocal).multiply(align);
+      // Joint frame A carries the cone (its z); frame B the bone. At rest B relative to A is restRelation (identity
+      // when the cone is centred on the bone); the twist window is centred on its twist.
+      const coneAlign = p.coneAxis ? new THREE.Quaternion().setFromUnitVectors(Z, v1.set(p.coneAxis[0], p.coneAxis[1], p.coneAxis[2]).normalize()) : align;
+      const frameA = new THREE.Quaternion().copy(restLocal).multiply(coneAlign);
+      const restRelation = coneAlign.clone().invert().multiply(align).normalize();
+      const twist0 = 2 * Math.atan2(restRelation.w < 0 ? -restRelation.z : restRelation.z, Math.abs(restRelation.w));
       writeFrame(bone, frame, 0);
       const force = p.acceleration ? [p.acceleration[0] * mass, p.acceleration[1] * mass, p.acceleration[2] * mass] : null;
       const body = this.set.addLink({
@@ -533,8 +544,8 @@ export class ChainRig {
         frameA: [anchorPos.x, anchorPos.y, anchorPos.z, frameA.x, frameA.y, frameA.z, frameA.w],
         frameB: [0, 0, 0, align.x, align.y, align.z, align.w],
         cone: p.cone,
-        twistLo: -p.twist,
-        twistHi: p.twist,
+        twistLo: Math.max(-3.1, twist0 - p.twist),
+        twistHi: Math.min(3.1, twist0 + p.twist),
         hertz: 0,
         dampingRatio: 0,
         force,
@@ -573,6 +584,7 @@ export class ChainRig {
         kSag: 0,
         gravityTorque: new THREE.Vector3(),
         frameA,
+        restRelation,
         gravityScale: p.gravityScale
       });
       for (const other of p.ignore ?? []) this.set.ignore(body, other);
@@ -660,6 +672,7 @@ export class ChainRig {
       const angle = Math.min(v1.length(), CHAIN_SAG_COMPENSATION);
       if (angle > 1e-9) q1.setFromAxisAngle(v1.normalize(), angle);
       else q1.identity();
+      q1.multiply(l.restRelation);
       this.drives[d + 5] = q1.x;
       this.drives[d + 6] = q1.y;
       this.drives[d + 7] = q1.z;
