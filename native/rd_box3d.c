@@ -25,12 +25,12 @@
 #define RD_MAX_JOINTS 1024
 #define RD_MAX_PINS 8
 
-#define RD_ERR_FULL -1
-#define RD_ERR_NONFINITE -2
-#define RD_ERR_QUAT -3
-#define RD_ERR_INDEX -4
-#define RD_ERR_PARAM -5
-#define RD_ERR_STATE -6
+#define RD_ERR_FULL ( -1 )
+#define RD_ERR_NONFINITE ( -2 )
+#define RD_ERR_QUAT ( -3 )
+#define RD_ERR_INDEX ( -4 )
+#define RD_ERR_PARAM ( -5 )
+#define RD_ERR_STATE ( -6 )
 
 // Default collision categories (rd_set_filter replaces them per body): static boxes and ragdoll capsules.
 #define RD_CATEGORY_STATIC 1u
@@ -121,7 +121,7 @@ static int bodyOk( const rdWorld* w, int i )
 EMSCRIPTEN_KEEPALIVE rdWorld* rd_world_create( float gx, float gy, float gz, int subSteps, float contactHertz, float maxLinearSpeed,
 											   float constraintHertz, float constraintDamping, int enableSleep )
 {
-	float values[7] = { gx, gy, gz, contactHertz, maxLinearSpeed, constraintHertz, constraintDamping };
+	const float values[7] = { gx, gy, gz, contactHertz, maxLinearSpeed, constraintHertz, constraintDamping };
 	if ( !allFinite( values, 7 ) || subSteps < 1 || subSteps > 64 )
 		return NULL;
 	rdWorld* w = calloc( 1, sizeof( rdWorld ) );
@@ -284,7 +284,7 @@ EMSCRIPTEN_KEEPALIVE int rd_destroy_body( rdWorld* w, int body )
 	return 0;
 }
 
-EMSCRIPTEN_KEEPALIVE float rd_body_mass( rdWorld* w, int body )
+EMSCRIPTEN_KEEPALIVE float rd_body_mass( const rdWorld* w, int body )
 {
 	return bodyOk( w, body ) ? b3Body_GetMass( w->bodies[body] ) : -1.0f;
 }
@@ -594,7 +594,7 @@ EMSCRIPTEN_KEEPALIVE int rd_step( rdWorld* w, float timeStep )
 	return 0;
 }
 
-EMSCRIPTEN_KEEPALIVE int rd_awake_body_count( rdWorld* w )
+EMSCRIPTEN_KEEPALIVE int rd_awake_body_count( const rdWorld* w )
 {
 	return w == NULL ? RD_ERR_STATE : b3World_GetAwakeBodyCount( w->id );
 }
@@ -636,7 +636,7 @@ EMSCRIPTEN_KEEPALIVE int rd_grab_move( rdWorld* w, float x, float y, float z, fl
 {
 	if ( w == NULL || !w->hasGrab )
 		return RD_ERR_STATE;
-	float v[4] = { x, y, z, timeStep };
+	const float v[4] = { x, y, z, timeStep };
 	if ( !allFinite( v, 4 ) )
 		return RD_ERR_NONFINITE;
 	if ( !( timeStep > 0.0f ) )
@@ -650,7 +650,7 @@ EMSCRIPTEN_KEEPALIVE int rd_grab_tune( rdWorld* w, float hertz, float damping, f
 {
 	if ( w == NULL || !w->hasGrab )
 		return RD_ERR_STATE;
-	float v[3] = { hertz, damping, maxForce };
+	const float v[3] = { hertz, damping, maxForce };
 	if ( !allFinite( v, 3 ) )
 		return RD_ERR_NONFINITE;
 	if ( hertz < 0.0f || damping < 0.0f || maxForce < 0.0f )
@@ -662,7 +662,7 @@ EMSCRIPTEN_KEEPALIVE int rd_grab_tune( rdWorld* w, float hertz, float damping, f
 }
 
 // Magnitude of the grab joint's constraint force (N); 0 without a grab.
-EMSCRIPTEN_KEEPALIVE float rd_grab_force( rdWorld* w )
+EMSCRIPTEN_KEEPALIVE float rd_grab_force( const rdWorld* w )
 {
 	if ( w == NULL || !w->hasGrab )
 		return 0.0f;
@@ -747,7 +747,7 @@ EMSCRIPTEN_KEEPALIVE int rd_pin_update( rdWorld* w, int pin, const float* frame,
 	int err = readFrame( frame, &t );
 	if ( err != 0 )
 		return err;
-	float v[3] = { timeStep, maxForce, maxTorque };
+	const float v[3] = { timeStep, maxForce, maxTorque };
 	if ( !allFinite( v, 3 ) )
 		return RD_ERR_NONFINITE;
 	if ( !( timeStep > 0.0f ) || maxForce < 0.0f || maxTorque < 0.0f )
@@ -761,7 +761,7 @@ EMSCRIPTEN_KEEPALIVE int rd_pin_update( rdWorld* w, int pin, const float* frame,
 
 // Closest ray hit against ragdoll bodies. ray: origin xyz, translation xyz. out: point(3), normal(3), fraction.
 // Returns the body index, -1 without a hit, or an error code below -1.
-EMSCRIPTEN_KEEPALIVE int rd_raycast( rdWorld* w, const float* ray, float* out )
+EMSCRIPTEN_KEEPALIVE int rd_raycast( const rdWorld* w, const float* ray, float* out )
 {
 	if ( w == NULL )
 		return RD_ERR_STATE;
@@ -1017,7 +1017,7 @@ EMSCRIPTEN_KEEPALIVE int rd_set_awake( rdWorld* w, int body, int awake )
 
 // Awake state of bodies [first, first + count) into out (1 awake, 0 asleep or static, -1 free slot).
 // Returns the number awake.
-EMSCRIPTEN_KEEPALIVE int rd_awake_states( rdWorld* w, int first, int count, float* out )
+EMSCRIPTEN_KEEPALIVE int rd_awake_states( const rdWorld* w, int first, int count, float* out )
 {
 	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
 		return RD_ERR_INDEX;
@@ -1366,7 +1366,7 @@ EMSCRIPTEN_KEEPALIVE int rd_sphere_query( rdWorld* w, int count, const float* sp
 		int n = 0;
 		for ( int k = 0; k < c->count; ++k )
 		{
-			rdSqCandidate* item = c->items + k;
+			const rdSqCandidate* item = c->items + k;
 			int bit = item->body - ignoreFirst;
 			if ( item->body >= 0 && bit >= 0 && bit < RD_SQ_IGNORE_BITS && ( ignore >> bit ) & 1u )
 				continue;
@@ -2321,7 +2321,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_masses( rdChains* c, int first, int count )
 
 // Box3D's own profile of the world's last step (ms) into out[0..8): step, pairs, collide, solve, prepare
 // constraints, integrate velocities, warm start, solve impulses, relax impulses (diagnostics).
-EMSCRIPTEN_KEEPALIVE int rd_world_profile( rdWorld* w, float* out )
+EMSCRIPTEN_KEEPALIVE int rd_world_profile( const rdWorld* w, float* out )
 {
 	if ( w == NULL )
 		return RD_ERR_STATE;
