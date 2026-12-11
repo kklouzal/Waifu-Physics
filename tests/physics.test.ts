@@ -55,6 +55,21 @@ test("both module builds load and create worlds", async () => {
   }
 });
 
+test("a failed module instantiation rejects the load (it does not hang)", async () => {
+  // Not a wasm module, and a fetch answered with an error: both builds' sources.
+  const bad = new Uint8Array([0, 97, 115, 109, 9, 9, 9, 9]);
+  for (const prefer of ["simd", "scalar"] as const) {
+    let timer: NodeJS.Timeout | undefined;
+    const hang = new Promise<"hang">((resolve) => (timer = setTimeout(() => resolve("hang"), 5000)));
+    const outcome = await Promise.race([loadPhysicsEngine({ simd: bad, scalar: bad, prefer }).then(() => "loaded", (error: unknown) => error), hang]);
+    clearTimeout(timer);
+    assert.ok(outcome instanceof Error, `${prefer}: ${String(outcome)}`);
+    assert.match(outcome.message, new RegExp(`wasm instantiation failed \\(${prefer} build\\)`));
+  }
+  const notFound = new Response("missing", { status: 404 });
+  await assert.rejects(loadPhysicsEngine({ simd: notFound, scalar: notFound, prefer: "scalar" }), /wasm fetch failed \(404/);
+});
+
 test("the boundary rejects non-finite values, bad quaternions, bad indices and sizes", async () => {
   const e = await engine();
   const w = e.createWorld();
