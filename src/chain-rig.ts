@@ -728,12 +728,17 @@ export class ChainRig {
       }
       if (broken) continue;
       const l = this.links[i]!;
-      const ps = l.parentLink >= 0 ? L.subarray(l.parentLink * BODY_STATE_FLOATS) : D.subarray(l.parent * BODY_STATE_FLOATS);
-      const ls = L.subarray(i * BODY_STATE_FLOATS);
-      q1.set(ps[3]!, ps[4]!, ps[5]!, ps[6]!);
-      v1.copy(l.anchor).applyQuaternion(q1);
-      const gap = Math.hypot(ps[0]! + v1.x - ls[0]!, ps[1]! + v1.y - ls[1]!, ps[2]! + v1.z - ls[2]!);
-      if (!(gap < CHAIN_BREAK_DISTANCE)) broken = true;
+      const P = l.parentLink >= 0 ? L : D;
+      const p = (l.parentLink >= 0 ? l.parentLink : l.parent) * BODY_STATE_FLOATS;
+      const o = i * BODY_STATE_FLOATS;
+      // The joint anchor in the world: parent position + parent rotation applied to the anchor (v + 2w(u x v) + 2u x (u x v)).
+      const qx = P[p + 3]!, qy = P[p + 4]!, qz = P[p + 5]!, qw = P[p + 6]!;
+      const ax = l.anchor.x, ay = l.anchor.y, az = l.anchor.z;
+      const tx = 2 * (qy * az - qz * ay), ty = 2 * (qz * ax - qx * az), tz = 2 * (qx * ay - qy * ax);
+      const dx = P[p]! + ax + qw * tx + qy * tz - qz * ty - L[o]!;
+      const dy = P[p + 1]! + ay + qw * ty + qz * tx - qx * tz - L[o + 1]!;
+      const dz = P[p + 2]! + az + qw * tz + qx * ty - qy * tx - L[o + 2]!;
+      if (!(dx * dx + dy * dy + dz * dz < CHAIN_BREAK_DISTANCE * CHAIN_BREAK_DISTANCE)) broken = true;
     }
   }
 
