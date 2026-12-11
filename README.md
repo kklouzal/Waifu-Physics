@@ -115,6 +115,10 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   motion). Drivers move at their sampled speed whatever the phase of the steps against the frames (0 or 2 steps a
   frame at 60 Hz, one every few frames at 120-165 Hz), and `write(alpha)` with alpha = accumulator / dt then shows
   the state a step behind the frame time every frame.
+- Styled shape: each joint's spring target is its rest relation turned against the sag that gravity (at the link's
+  gravity scale) would give it at rest as the chain hung at build, so a chain rests in its styled shape, as classic
+  spring bones hold it, and gravity acts on its motion and when the parent turns (she leans or lies down); capped at
+  `CHAIN_SAG_COMPENSATION` (0.6 rad) and re-aimed with every feel change (`tune` carries the target rotation).
 - Drive headroom: a joint's spring acts on the rotational mass of the two links it joins and is capped at `maxHertz`.
   A millimetre mount carrying a heavy part (a wing, a bag) would need a spring far above the cap and hang well off its
   pose; links of such joints get the inertia the spring needs at `CHAIN_DRIVE_HEADROOM` (0.8) of the cap, a tiny share

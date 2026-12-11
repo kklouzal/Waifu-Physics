@@ -49,6 +49,8 @@ export const CHAIN_AXIAL_INERTIA = 0.25;
  * drawn in, hung from its anchor and moving rigidly with it (ChainRig.recoveries counts it). Loads the solver does resolve stretch a joint 30 mm at most.
  */
 export const CHAIN_BREAK_DISTANCE = 0.05;
+/** Largest spring-target turn (rad) against the rest sag (applyFeel). */
+export const CHAIN_SAG_COMPENSATION = 0.6;
 /** Joint springs are sized to need at most this share of the rig's maxHertz (inertia floors, see addChain). */
 export const CHAIN_DRIVE_HEADROOM = 0.8;
 /** Drivers continue their last sampled motion at most this long (s) before or after the samples (a long frame). */
@@ -221,6 +223,10 @@ interface LinkRec {
   /** Air drag at feel 1 (1/s). */
   drag: number;
   angularDrag: number;
+  /** Joint frame A in the parent body (the rest relation and the cone axis). */
+  frameA: THREE.Quaternion;
+  /** Gravity's torque on the joint's subtree at rest under true gravity as she stood at build (N m, joint frame A). */
+  gravityTorque: THREE.Vector3;
   /** Stiffness parts (N m/rad): from the frequency, and from the sag limit; and the own gravity scale. */
   kFrequency: number;
   kSag: number;
@@ -268,16 +274,22 @@ interface DriveSegment {
  * Per joint of one chain: stiffness from the frequency and from the sag limit (N m/rad), and the inertia of everything
  * it carries about it, from the rest geometry (subtree mass, its centre's distance from the joint, its inertia).
  */
-function chainStiffness(segs: readonly DriveSegment[], params: readonly ChainLinkParams[]): Array<{ kFrequency: number; kSag: number; inertiaSub: number }> {
+function chainStiffness(
+  segs: readonly DriveSegment[],
+  params: readonly ChainLinkParams[],
+  gravity: THREE.Vector3 | null = null
+): Array<{ kFrequency: number; kSag: number; inertiaSub: number; torque: THREE.Vector3 }> {
   const n = segs.length;
-  // Rest geometry in the parent's frame (m): joint positions and link centres.
+  // Rest geometry in the parent's frame (m): joint positions and link centres; and the frame of each joint's parent body.
   const joints: THREE.Vector3[] = [];
   const centres: THREE.Vector3[] = [];
+  const above: THREE.Quaternion[] = [];
   const rot = new THREE.Quaternion();
   const pos = new THREE.Vector3();
   for (let j = 0; j < n; j++) {
     const r = segs[j]!;
     pos.add(v1.copy(r.anchor).applyQuaternion(rot));
+    above.push(rot.clone());
     rot.multiply(r.restLocal);
     joints.push(pos.clone());
     centres.push(v2.copy(r.c1).add(r.c2).multiplyScalar(0.5).applyQuaternion(rot).add(pos).clone());
@@ -298,7 +310,13 @@ function chainStiffness(segs: readonly DriveSegment[], params: readonly ChainLin
     const lever = Math.max(com.distanceTo(joints[j]!), 0.25 * segs[j]!.length);
     const kFrequency = p.frequency > 0 ? (2 * Math.PI * p.frequency) ** 2 * own ** (1 - p.loadShare) * I ** p.loadShare : 0;
     const kSag = p.sag > 0 ? (M * CHAIN_GRAVITY * lever) / p.sag : 0;
-    out.push({ kFrequency, kSag, inertiaSub: I });
+    // Gravity's torque on everything the joint carries, about it, in its parent body's frame.
+    const torque = new THREE.Vector3();
+    if (gravity) {
+      for (let i = j; i < n; i++) torque.add(v1.copy(centres[i]!).sub(joints[j]!).cross(gravity).multiplyScalar(segs[i]!.mass));
+      torque.applyQuaternion(q3.copy(above[j]!).invert());
+    }
+    out.push({ kFrequency, kSag, inertiaSub: I, torque });
   }
   return out;
 }
@@ -551,6 +569,8 @@ export class ChainRig {
         angularDrag: p.angularDrag,
         kFrequency: 0,
         kSag: 0,
+        gravityTorque: new THREE.Vector3(),
+        frameA,
         gravityScale: p.gravityScale
       });
       for (const other of p.ignore ?? []) this.set.ignore(body, other);
@@ -572,9 +592,14 @@ export class ChainRig {
     for (const chain of chains) {
       const n = chain.bones.length;
       const recs = this.links.slice(at, at + n);
+      // True gravity in the chain parent's frame as she stands now (at build).
+      chain.parent.updateWorldMatrix(true, false);
+      chain.parent.matrixWorld.decompose(v3, q2, s1);
+      const gravity = new THREE.Vector3(0, -CHAIN_GRAVITY, 0).applyQuaternion(q2.normalize().invert());
       const k = chainStiffness(
         recs.map((r) => ({ anchor: r.anchor, restLocal: r.restLocal, c1: r.c1, c2: r.c2, mass: r.mass, inertia: r.inertia, length: r.tail.length() })),
-        chain.links
+        chain.links,
+        gravity
       );
       recs.forEach((r, j) => {
         const p = chain.links[j]!;
@@ -583,6 +608,7 @@ export class ChainRig {
         r.drag = p.drag;
         r.angularDrag = p.angularDrag;
         r.inertiaSub = k[j]!.inertiaSub;
+        r.gravityTorque.copy(k[j]!.torque).applyQuaternion(q1.copy(r.frameA).invert());
         r.zeta = p.zeta;
         r.rotMass = 1 / (1 / r.inertia + (j > 0 ? 1 / recs[j - 1]!.inertia : 0));
       });
@@ -609,7 +635,19 @@ export class ChainRig {
       this.drives[d + 1] = Math.min(this.maxZeta, omega > 0 ? c / (2 * l.rotMass * omega) : 0);
       this.drives[d + 2] = l.drag * damping;
       this.drives[d + 3] = l.angularDrag * damping;
-      this.drives[d + 4] = l.gravityScale + gravity * (1 - l.gravityScale);
+      const g = l.gravityScale + gravity * (1 - l.gravityScale);
+      this.drives[d + 4] = g;
+      // Spring target: the rest relation turned against the sag gravity gives it at rest as she stood at build, so the
+      // chain rests in its styled shape (as the classic springs hold it) and gravity acts on its motion and when she
+      // leans or lies down (the target stays in the parent's frame). Capped at CHAIN_SAG_COMPENSATION.
+      v1.copy(l.gravityTorque).multiplyScalar(k > 0 ? -g / k : 0);
+      const angle = Math.min(v1.length(), CHAIN_SAG_COMPENSATION);
+      if (angle > 1e-9) q1.setFromAxisAngle(v1.normalize(), angle);
+      else q1.identity();
+      this.drives[d + 5] = q1.x;
+      this.drives[d + 6] = q1.y;
+      this.drives[d + 7] = q1.z;
+      this.drives[d + 8] = q1.w;
     });
     if (this.links.length) this.set.tune(this.firstLink, this.links.length, this.drives);
   }

@@ -13,8 +13,11 @@ import { BODY_STATE_FLOATS, FRAME_FLOATS, PhysicsInputError, type PhysicsEngine,
 
 /** Floats per body in the set's I/O buffer (a full body state). */
 export const CHAIN_IO_FLOATS = 13;
-/** Floats per link in a tune: spring hertz, spring damping ratio, linear damping, angular damping, gravity scale. */
-export const DRIVE_TUNE_FLOATS = 5;
+/**
+ * Floats per link in a tune: spring hertz, spring damping ratio, linear damping, angular damping, gravity scale, and
+ * the spring's target rotation (x y z w; joint frame B relative to frame A, identity: the rest pose).
+ */
+export const DRIVE_TUNE_FLOATS = 9;
 /** Floats per link in a local-rotation read: x y z w and an awake flag. */
 export const LOCAL_FLOATS = 5;
 
@@ -216,7 +219,7 @@ export class ChainSet {
 
   /**
    * Drives of links [first, first + count): `drives` holds DRIVE_TUNE_FLOATS per link (spring hertz, spring
-   * damping ratio, linear damping, angular damping, gravity scale).
+   * damping ratio, linear damping, angular damping, gravity scale, spring target rotation x y z w).
    */
   tune(first: number, count: number, drives: Float32Array): void {
     const e = this.live();

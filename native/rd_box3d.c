@@ -1910,7 +1910,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_ignore_own( rdChains* c, int link, int other 
 }
 
 // Drives of links [first, first + count): io[13 i ..] spring hertz, spring damping ratio, linear damping, angular
-// damping (1/s), gravity scale. Validated first.
+// damping (1/s), gravity scale, spring target rotation x y z w (joint frame B relative to frame A; unit). Validated first.
 EMSCRIPTEN_KEEPALIVE int rd_chains_tune( rdChains* c, int first, int count )
 {
 	if ( !chainOk( c, first, count ) )
@@ -1920,10 +1920,13 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_tune( rdChains* c, int first, int count )
 		const float* d = c->io + RD_CHAIN_IO_FLOATS * i;
 		if ( !c->isLink[i] )
 			return RD_ERR_INDEX;
-		if ( !allFinite( d, 5 ) )
+		if ( !allFinite( d, 9 ) )
 			return RD_ERR_NONFINITE;
 		if ( d[0] < 0.0f || d[1] < 0.0f || d[2] < 0.0f || d[3] < 0.0f )
 			return RD_ERR_PARAM;
+		float n2 = d[5] * d[5] + d[6] * d[6] + d[7] * d[7] + d[8] * d[8];
+		if ( n2 < 0.98f || n2 > 1.02f )
+			return RD_ERR_QUAT;
 	}
 	for ( int i = first; i < first + count; ++i )
 	{
@@ -1931,6 +1934,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_tune( rdChains* c, int first, int count )
 		b3SphericalJoint_EnableSpring( c->joints[i], d[0] > 0.0f );
 		b3SphericalJoint_SetSpringHertz( c->joints[i], d[0] );
 		b3SphericalJoint_SetSpringDampingRatio( c->joints[i], d[1] );
+		b3SphericalJoint_SetTargetRotation( c->joints[i], b3NormalizeQuat( ( b3Quat ){ { d[5], d[6], d[7] }, d[8] } ) );
 		b3Body_SetLinearDamping( c->bodies[i], d[2] );
 		b3Body_SetAngularDamping( c->bodies[i], d[3] );
 		b3Body_SetGravityScale( c->bodies[i], d[4] );

@@ -74,7 +74,7 @@ test("chain sets validate at the boundary and survive repeated small-set lifecyc
   }
 });
 
-test("a horizontal chain holds its style within the sag limit, stays connected and settles", async () => {
+test("a horizontal chain holds its style (the spring target carries its sag as she stood at build), stays connected and settles; gravity still acts when she turns over", async () => {
   const e = await engine();
   for (const subSteps of [8, 16]) {
     const w = world(e, subSteps);
@@ -85,10 +85,22 @@ test("a horizontal chain holds its style within the sag limit, stays connected a
     assert.ok(m.finite);
     assert.ok(m.stretchMax < 0.002, `stretch ${m.stretchMax} m at ${subSteps} substeps`);
     assert.ok(m.relSpeedMax < 0.1, `still moving ${m.relSpeedMax} rad/s at ${subSteps} substeps`);
-    // The tip droops: below the root, but the chain is not hanging.
-    const tip = c.bones.at(-1)!.localToWorld(c.tail.clone());
+    // At rest as built: the styled (rest) shape.
+    let tip = c.bones.at(-1)!.localToWorld(c.tail.clone());
     const droop = Math.atan2(1.5 - tip.y, tip.x);
-    assert.ok(droop > 0.1 && droop < 1.2, `droop ${droop} rad`);
+    assert.ok(Math.abs(droop) < 0.02, `droop at build ${droop} rad`);
+    // A live feel change re-aims the targets with the new stiffness: still styled.
+    rig.setFeel({ stiffness: 2, damping: 1, gravity: 0 });
+    for (let s = 0; s < 120; s++) step(rig, w, c.root);
+    tip = c.bones.at(-1)!.localToWorld(c.tail.clone());
+    assert.ok(Math.abs(Math.atan2(1.5 - tip.y, tip.x)) < 0.02, "styled after a feel change");
+    // Rolled a quarter turn about the chain (she lies on her side): gravity bends it across its styled plane.
+    c.root.rotation.x = Math.PI / 2;
+    for (let s = 0; s < 240; s++) step(rig, w, c.root);
+    c.root.updateMatrixWorld(true);
+    tip = c.bones.at(-1)!.localToWorld(c.tail.clone());
+    const across = Math.atan2(1.5 - tip.y, tip.x);
+    assert.ok(across > 0.1 && across < 1.2, `droop rolled ${across} rad at ${subSteps} substeps`);
     rig.dispose();
     w.dispose();
   }
@@ -117,22 +129,28 @@ test("a shaken chain stays finite and connected; feel scales the drives live", a
   w.dispose();
 });
 
-test("gravity realism blends a weightless (authored) chain toward true gravity, holding its sag limit", async () => {
+test("gravity realism blends a weightless (authored) chain toward true gravity, holding its style", async () => {
   const e = await engine();
   const droopAt = (gravity: number) => {
     const w = world(e, 8);
     const c = chain(4, 0.05, [1, 0, 0]);
     const rig = new ChainRig(w, [{ parent: c.root, bones: c.bones, restLocal: c.bones.map((b) => b.quaternion.clone()), tail: c.tail, links: c.bones.map(() => params({ frequency: 3, sag: 0.3, gravityScale: 0, zeta: 0.3, mask: 0 })) }], [], [], { maxHertz: 120, feel: { stiffness: 1, damping: 1, gravity } });
     for (let s = 0; s < 240; s++) step(rig, w, c.root);
-    const tip = c.bones.at(-1)!.localToWorld(c.tail.clone());
+    const built = c.bones.at(-1)!.localToWorld(c.tail.clone());
+    // Rolled a quarter turn about the chain: the weight acts across the styled plane.
+    c.root.rotation.x = Math.PI / 2;
+    for (let s = 0; s < 240; s++) step(rig, w, c.root);
+    c.root.updateMatrixWorld(true);
+    const rolled = c.bones.at(-1)!.localToWorld(c.tail.clone());
     rig.dispose();
     w.dispose();
-    return Math.atan2(1.5 - tip.y, tip.x);
+    return { built: Math.atan2(1.5 - built.y, built.x), rolled: Math.atan2(1.5 - rolled.y, rolled.x) };
   };
   const authored = droopAt(0);
   const real = droopAt(1);
-  assert.ok(Math.abs(authored) < 0.01, `weightless chain droops ${authored} rad`);
-  assert.ok(real > 0.1 && real < 1.2, `true gravity droop ${real} rad`);
+  assert.ok(Math.abs(authored.built) < 0.01 && Math.abs(authored.rolled) < 0.01, `weightless chain droops ${JSON.stringify(authored)} rad`);
+  assert.ok(Math.abs(real.built) < 0.02, `true gravity at build: ${real.built} rad (styled shape held)`);
+  assert.ok(real.rolled > 0.1 && real.rolled < 1.2, `true gravity rolled: ${real.rolled} rad`);
 });
 
 /** root -> b0 (b0's child b1 `first` m below) -> b1 (tail `second` m below): a short helper above a long link. */
