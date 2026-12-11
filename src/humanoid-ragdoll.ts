@@ -157,11 +157,39 @@ export interface BuildRagdollSpecOptions {
   maxVertices?: number;
 }
 
+/** Per geometry, each vertex's dominant skin index (largest weight; skin weights never change: computed once). */
+const dominantCache = new WeakMap<THREE.BufferGeometry, Uint32Array>();
+function dominantBones(g: THREE.BufferGeometry, si: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, sw: THREE.BufferAttribute | THREE.InterleavedBufferAttribute): Uint32Array {
+  const cached = dominantCache.get(g);
+  if (cached && cached.length === si.count) return cached;
+  const out = new Uint32Array(si.count);
+  for (let i = 0; i < si.count; i++) {
+    let best = 0;
+    let bestWeight = -1;
+    for (let k = 0; k < 4; k++) {
+      const w = sw.getComponent(i, k);
+      if (w > bestWeight) {
+        bestWeight = w;
+        best = si.getComponent(i, k);
+      }
+    }
+    out[i] = best;
+  }
+  dominantCache.set(g, out);
+  return out;
+}
+
 /**
  * Calls `visit` with the dominant bone (largest skin weight) and world rest position of skinned vertices of
- * `meshes`, evenly strided so that at most `maxVertices` are visited in total. The vector is reused.
+ * `meshes`, evenly strided so that at most `maxVertices` are visited in total, whose dominant bone `accept`s (default:
+ * all; the stride is over every vertex either way). The vector is reused.
  */
-export function forEachSkinnedVertex(meshes: readonly THREE.SkinnedMesh[], maxVertices: number, visit: (bone: THREE.Bone, world: THREE.Vector3) => void): void {
+export function forEachSkinnedVertex(
+  meshes: readonly THREE.SkinnedMesh[],
+  maxVertices: number,
+  visit: (bone: THREE.Bone, world: THREE.Vector3) => void,
+  accept: (bone: THREE.Bone) => boolean = () => true
+): void {
   const total = meshes.reduce((sum, mesh) => sum + mesh.geometry.attributes.position!.count, 0);
   const stride = Math.max(1, Math.ceil(total / maxVertices));
   const v = new THREE.Vector3();
@@ -172,18 +200,11 @@ export function forEachSkinnedVertex(meshes: readonly THREE.SkinnedMesh[], maxVe
     if (!si || !sw || !mesh.skeleton) continue;
     mesh.updateMatrixWorld(true);
     const count = g.attributes.position!.count;
+    const dominant = dominantBones(g, si, sw);
     for (let i = 0; i < count; i += stride) {
-      let best = 0;
-      let bestWeight = -1;
-      for (let k = 0; k < 4; k++) {
-        const w = sw.getComponent(i, k);
-        if (w > bestWeight) {
-          bestWeight = w;
-          best = si.getComponent(i, k);
-        }
-      }
-      const bone = mesh.skeleton.bones[best];
-      if (!bone) continue;
+      const bone = mesh.skeleton.bones[dominant[i]!];
+      // Skinned on the CPU only when wanted (the skinning is most of the cost).
+      if (!bone || !accept(bone)) continue;
       mesh.getVertexPosition(i, v);
       visit(bone, v.applyMatrix4(mesh.matrixWorld));
     }

@@ -413,7 +413,9 @@ export class ChainRig {
     this.feelNow = { ...(options.feel ?? { stiffness: 1, damping: 1, gravity: 0 }) };
     this.maxHertz = options.maxHertz ?? Infinity;
     this.maxZeta = options.maxDampingRatio ?? Infinity;
-    for (const chain of chains) chain.parent.updateWorldMatrix(true, false);
+    // The world matrices everything below reads, each object once (parents first): updating each with its parents
+    // per read was most of a large rig's construction.
+    refreshWorld([...chains.flatMap((c) => [c.parent, ...c.bones]), ...colliders.map((c) => c.bone)]);
     // A chain whose parent bone hangs from a link of another chain (through bones the rig does not simulate) is jointed
     // to that link; the others hang from drivers. Built parents first.
     const linkAt = new Map<THREE.Object3D, readonly [number, number]>();
@@ -452,7 +454,6 @@ export class ChainRig {
     const frame = new Float32Array(FRAME_FLOATS);
     try {
       this.drivers.forEach((d, i) => {
-        d.bone.updateWorldMatrix(true, false);
         writeFrame(d.bone, frame, 0);
         const s = worldScale(d.bone);
         const col = i >= anchorOf.size ? colliders[i - anchorOf.size]! : null;
@@ -537,7 +538,6 @@ export class ChainRig {
       for (let node = bone.parent; node !== above; node = node.parent) {
         if (!node || ((node as THREE.Bone).isBone && !(j === 0 && branch))) throw new Error(`chain rig: ${bone.name} is not linked below the previous chain bone`);
       }
-      bone.updateWorldMatrix(true, false);
       const s = worldScale(bone);
       // Offsets from world matrices (scale stripped, metres): the same as the local position for a direct child, and
       // through the static nodes otherwise.
@@ -736,7 +736,6 @@ export class ChainRig {
       const n = chain.bones.length;
       const recs = this.links.slice(first, first + n);
       // True gravity in the frame of the body the chain hangs from, as she stands now (at build).
-      frame.updateWorldMatrix(true, false);
       frame.matrixWorld.decompose(v3, q2, s1);
       const gravity = new THREE.Vector3(0, -CHAIN_GRAVITY, 0).applyQuaternion(q2.normalize().invert());
       const k = chainStiffness(
@@ -1269,10 +1268,20 @@ export class ChainRig {
   }
 }
 
-/** The frame of `to` relative to `from` from their world matrices, scale stripped (position in metres). */
+/** World matrices of `objects` and of their ancestors, each updated once, parents first. */
+function refreshWorld(objects: Iterable<THREE.Object3D>): void {
+  const done = new Set<THREE.Object3D>();
+  const visit = (o: THREE.Object3D | null): void => {
+    if (!o || done.has(o)) return;
+    visit(o.parent);
+    o.updateWorldMatrix(false, false);
+    done.add(o);
+  };
+  for (const o of objects) visit(o);
+}
+
+/** The frame of `to` relative to `from` from their world matrices (current: refreshWorld), scale stripped (metres). */
 function relativeFrame(from: THREE.Object3D, to: THREE.Object3D): { position: THREE.Vector3; quaternion: THREE.Quaternion } {
-  from.updateWorldMatrix(true, false);
-  to.updateWorldMatrix(true, false);
   const pa = new THREE.Vector3();
   const qa = new THREE.Quaternion();
   const pb = new THREE.Vector3();
