@@ -49,6 +49,8 @@ export const CHAIN_AXIAL_INERTIA = 0.25;
  * drawn in, hung from its anchor and moving rigidly with it (ChainRig.recoveries counts it). Loads the solver does resolve stretch a joint 30 mm at most.
  */
 export const CHAIN_BREAK_DISTANCE = 0.05;
+/** Joint springs are sized to need at most this share of the rig's maxHertz (inertia floors, see addChain). */
+export const CHAIN_DRIVE_HEADROOM = 0.8;
 /** Drivers continue their last sampled motion at most this long (s) before or after the samples (a long frame). */
 export const CHAIN_MAX_EXTRAPOLATION = 0.1;
 
@@ -251,6 +253,56 @@ export function capsuleMass(length: number, radius: number, density: number): { 
   return { mass: mc + mh, inertia };
 }
 
+/** A link's rest geometry and mass properties, as the drives see them (body-local, metres). */
+interface DriveSegment {
+  anchor: THREE.Vector3;
+  restLocal: THREE.Quaternion;
+  c1: THREE.Vector3;
+  c2: THREE.Vector3;
+  mass: number;
+  inertia: number;
+  length: number;
+}
+
+/**
+ * Per joint of one chain: stiffness from the frequency and from the sag limit (N m/rad), and the inertia of everything
+ * it carries about it, from the rest geometry (subtree mass, its centre's distance from the joint, its inertia).
+ */
+function chainStiffness(segs: readonly DriveSegment[], params: readonly ChainLinkParams[]): Array<{ kFrequency: number; kSag: number; inertiaSub: number }> {
+  const n = segs.length;
+  // Rest geometry in the parent's frame (m): joint positions and link centres.
+  const joints: THREE.Vector3[] = [];
+  const centres: THREE.Vector3[] = [];
+  const rot = new THREE.Quaternion();
+  const pos = new THREE.Vector3();
+  for (let j = 0; j < n; j++) {
+    const r = segs[j]!;
+    pos.add(v1.copy(r.anchor).applyQuaternion(rot));
+    rot.multiply(r.restLocal);
+    joints.push(pos.clone());
+    centres.push(v2.copy(r.c1).add(r.c2).multiplyScalar(0.5).applyQuaternion(rot).add(pos).clone());
+  }
+  const out = [];
+  for (let j = 0; j < n; j++) {
+    let M = 0;
+    const com = new THREE.Vector3();
+    for (let i = j; i < n; i++) {
+      M += segs[i]!.mass;
+      com.addScaledVector(centres[i]!, segs[i]!.mass);
+    }
+    com.multiplyScalar(1 / M);
+    let I = 0;
+    for (let i = j; i < n; i++) I += segs[i]!.inertia + segs[i]!.mass * centres[i]!.distanceToSquared(joints[j]!);
+    const own = segs[j]!.inertia + segs[j]!.mass * centres[j]!.distanceToSquared(joints[j]!);
+    const p = params[j]!;
+    const lever = Math.max(com.distanceTo(joints[j]!), 0.25 * segs[j]!.length);
+    const kFrequency = p.frequency > 0 ? (2 * Math.PI * p.frequency) ** 2 * own ** (1 - p.loadShare) * I ** p.loadShare : 0;
+    const kSag = p.sag > 0 ? (M * CHAIN_GRAVITY * lever) / p.sag : 0;
+    out.push({ kFrequency, kSag, inertiaSub: I });
+  }
+  return out;
+}
+
 function worldScale(o: THREE.Object3D): number {
   o.matrixWorld.decompose(v3, q2, s1);
   return (Math.abs(s1.x) + Math.abs(s1.y) + Math.abs(s1.z)) / 3;
@@ -422,6 +474,24 @@ export class ChainRig {
       geo[j]!.mass = Math.max(geo[j]!.mass, geo[j + 1]!.mass / CHAIN_MASS_RATIO);
       geo[j]!.inertia = Math.max(geo[j]!.inertia, geo[j + 1]!.inertia / CHAIN_MASS_RATIO);
     }
+    // A joint's spring acts on the rotational mass of the two links it joins (their own inertias), capped at maxHertz.
+    // A millimetre mount carrying a heavy part (a 14 mm root under a bat wing: its own inertia 1/20000 of the wing's
+    // about the joint) needs a spring far above the cap to hold the part, so the capped spring let it hang 20-30 deg.
+    // Both links of such a joint get the inertia the spring needs at CHAIN_DRIVE_HEADROOM of the cap: a tiny share of
+    // what the joint carries, so the swing itself barely changes. Two passes (the carried inertia includes the floors).
+    if (Number.isFinite(this.maxHertz)) {
+      const params = geo.map((g) => g.p);
+      const omega2 = (2 * Math.PI * this.maxHertz * CHAIN_DRIVE_HEADROOM) ** 2;
+      for (let pass = 0; pass < 2; pass++) {
+        const k = chainStiffness(geo.map((g) => ({ anchor: g.anchorPos, restLocal: g.restLocal, c1: g.c1, c2: g.c2, mass: g.mass, inertia: g.inertia, length: g.length })), params);
+        for (let j = 0; j < n; j++) {
+          // rotMass = 1 / (1 / I_j + 1 / I_parent) >= k / omega^2 when both are >= 2 k / omega^2 (a root's parent is kinematic).
+          const need = (j === 0 ? 1 : 2) * Math.max(k[j]!.kFrequency, k[j]!.kSag) / omega2;
+          geo[j]!.inertia = Math.max(geo[j]!.inertia, need);
+          if (j > 0) geo[j - 1]!.inertia = Math.max(geo[j - 1]!.inertia, need);
+        }
+      }
+    }
     let parentBody = anchor;
     for (let j = 0; j < n; j++) {
       const { bone, p, length, dir, radius, c1, c2, anchorPos, via, restLocal, own, mass, inertia } = geo[j]!;
@@ -502,42 +572,20 @@ export class ChainRig {
     for (const chain of chains) {
       const n = chain.bones.length;
       const recs = this.links.slice(at, at + n);
-      // Rest geometry in the parent's frame (m): joint positions and link centres.
-      const joints: THREE.Vector3[] = [];
-      const centres: THREE.Vector3[] = [];
-      const rot = new THREE.Quaternion();
-      const pos = new THREE.Vector3();
-      for (let j = 0; j < n; j++) {
-        const r = recs[j]!;
-        pos.add(v1.copy(r.anchor).applyQuaternion(rot));
-        rot.multiply(r.restLocal);
-        joints.push(pos.clone());
-        centres.push(v2.copy(r.c1).add(r.c2).multiplyScalar(0.5).applyQuaternion(rot).add(pos).clone());
-      }
-      for (let j = 0; j < n; j++) {
-        let M = 0;
-        const com = new THREE.Vector3();
-        for (let i = j; i < n; i++) {
-          M += recs[i]!.mass;
-          com.addScaledVector(centres[i]!, recs[i]!.mass);
-        }
-        com.multiplyScalar(1 / M);
-        let I = 0;
-        for (let i = j; i < n; i++) I += recs[i]!.inertia + recs[i]!.mass * centres[i]!.distanceToSquared(joints[j]!);
-        const own = recs[j]!.inertia + recs[j]!.mass * centres[j]!.distanceToSquared(joints[j]!);
+      const k = chainStiffness(
+        recs.map((r) => ({ anchor: r.anchor, restLocal: r.restLocal, c1: r.c1, c2: r.c2, mass: r.mass, inertia: r.inertia, length: r.tail.length() })),
+        chain.links
+      );
+      recs.forEach((r, j) => {
         const p = chain.links[j]!;
-        const lever = Math.max(com.distanceTo(joints[j]!), 0.25 * recs[j]!.tail.length());
-        const kFrequency = p.frequency > 0 ? (2 * Math.PI * p.frequency) ** 2 * own ** (1 - p.loadShare) * I ** p.loadShare : 0;
-        const kSag = p.sag > 0 ? (M * CHAIN_GRAVITY * lever) / p.sag : 0;
-        const r = recs[j]!;
-        r.kFrequency = kFrequency;
-        r.kSag = kSag;
+        r.kFrequency = k[j]!.kFrequency;
+        r.kSag = k[j]!.kSag;
         r.drag = p.drag;
         r.angularDrag = p.angularDrag;
-        r.inertiaSub = I;
+        r.inertiaSub = k[j]!.inertiaSub;
         r.zeta = p.zeta;
         r.rotMass = 1 / (1 / r.inertia + (j > 0 ? 1 / recs[j - 1]!.inertia : 0));
-      }
+      });
       at += n;
     }
     this.applyFeel();

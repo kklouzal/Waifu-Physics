@@ -115,6 +115,10 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   motion). Drivers move at their sampled speed whatever the phase of the steps against the frames (0 or 2 steps a
   frame at 60 Hz, one every few frames at 120-165 Hz), and `write(alpha)` with alpha = accumulator / dt then shows
   the state a step behind the frame time every frame.
+- Drive headroom: a joint's spring acts on the rotational mass of the two links it joins and is capped at `maxHertz`.
+  A millimetre mount carrying a heavy part (a wing, a bag) would need a spring far above the cap and hang well off its
+  pose; links of such joints get the inertia the spring needs at `CHAIN_DRIVE_HEADROOM` (0.8) of the cap, a tiny share
+  of what the joint carries.
 - Failed joints: under accelerations beyond what the solver resolves at the world's substeps (a fling at about 20 g on
   millimetre links) a chain of short stiff links can run away into a spin that never settles. A chain with a link
   `CHAIN_BREAK_DISTANCE` (5 cm) off its joint anchor (or a non-finite state) is placed back in the shape its bones are

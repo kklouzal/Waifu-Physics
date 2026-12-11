@@ -387,6 +387,40 @@ test("a short stiff strand flung beyond what the solver resolves is placed back 
   }
 });
 
+test("a heavy part on a millimetre mount holds its pose: the joint springs get the inertia they need under the hertz cap", async () => {
+  const e = await engine();
+  const w = world(e, 16);
+  // A wing of 6 broad links sticking out sideways from a 14 mm mount link, stiff (sag 0.06 rad) under true gravity.
+  const lengths = [14, 30, 35, 60, 69, 66, 66].map((x) => x / 1000);
+  const radii = [6.9, 15, 15, 15, 15.6, 15, 15].map((x) => x / 1000);
+  const root = new THREE.Object3D();
+  root.position.set(0, 1, 0);
+  const dir = new THREE.Vector3(0.8, -0.6, 0).normalize();
+  const bones: THREE.Bone[] = [];
+  let p: THREE.Object3D = root;
+  lengths.forEach((_, j) => {
+    const b = new THREE.Bone();
+    if (j > 0) b.position.copy(dir).multiplyScalar(lengths[j - 1]!);
+    p.add(b);
+    bones.push(b);
+    p = b;
+  });
+  root.updateMatrixWorld(true);
+  const rest = bones.map((b) => b.quaternion.clone());
+  const links = lengths.map((_, j) => params({ radius: radii[j]!, density: 200, sag: 0.06, zeta: 0.5, cone: 0.52, twist: 0.14, mask: 0 }));
+  const rig = new ChainRig(w, [{ parent: root, bones, restLocal: rest.map((q) => q.clone()), tail: dir.clone().multiplyScalar(lengths.at(-1)!), links }], [], [], { maxHertz: 120 });
+  for (let k = 0; k < 240; k++) step(rig, w, root);
+  const hertz = rig.driveTable().map((d) => d.hertz);
+  assert.ok(Math.max(...hertz) <= 120 * 0.8 + 1e-6, `drives within the headroom: ${hertz.map((h) => h.toFixed(0)).join("/")}`);
+  bones.forEach((b, j) => {
+    const deg = (b.quaternion.angleTo(rest[j]!) * 180) / Math.PI;
+    // Holding the part horizontal would sag 0.06 rad (3.4 deg); a capped spring on the bare mount hung 20 deg.
+    assert.ok(deg < 4, `joint ${j} hangs ${deg.toFixed(1)} deg off its pose`);
+  });
+  rig.dispose();
+  w.dispose();
+});
+
 test("a chain linked through static basis nodes (not bones) moves like the same chain of direct children", async () => {
   const e = await engine();
   const tips: THREE.Vector3[][] = [];
