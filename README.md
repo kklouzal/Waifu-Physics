@@ -117,9 +117,9 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   the state a step behind the frame time every frame.
 - Failed joints: under accelerations beyond what the solver resolves at the world's substeps (a fling at about 20 g on
   millimetre links) a chain of short stiff links can run away into a spin that never settles. A chain with a link
-  `CHAIN_BREAK_DISTANCE` (5 cm) off its joint anchor (or a non-finite state) is placed back on its bones as drawn,
-  moving rigidly with its anchor, after the step (`recoveries` counts them); loads the solver resolves stretch a joint
-  3 cm at most and are left alone.
+  `CHAIN_BREAK_DISTANCE` (5 cm) off its joint anchor (or a non-finite state) is placed back in the shape its bones are
+  drawn in, hung from its anchor body and moving rigidly with it, after the step (`recoveries` counts them); loads the
+  solver resolves stretch a joint 3 cm at most and are left alone.
 - A chain's bones may be linked through static nodes that are not bones (an exported rig's basis nodes between two
   bones): joint anchors and rest relations come from world matrices and the write-back is relative to that node.
 - Colliders that follow bones can be excluded per link (`ChainLinkParams.ignoreColliders`, filter pairs inside the

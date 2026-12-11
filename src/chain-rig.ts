@@ -45,8 +45,8 @@ export const CHAIN_AXIAL_INERTIA = 0.25;
 /**
  * A joint whose link has come this far (m) off its anchor has failed: under accelerations beyond what the solver resolves
  * at the world's substeps (a fling at 20 g, millimetre links) a chain of short stiff links can run away into a spin
- * that never settles (joints 0.1-0.4 m apart, 1000+ rad/s). Such a chain is placed back on its bones as drawn, moving
- * rigidly with its anchor (ChainRig.recoveries counts it). Loads the solver does resolve stretch a joint 30 mm at most.
+ * that never settles (joints 0.1-0.4 m apart, 1000+ rad/s). Such a chain is placed back in the shape its bones are
+ * drawn in, hung from its anchor and moving rigidly with it (ChainRig.recoveries counts it). Loads the solver does resolve stretch a joint 30 mm at most.
  */
 export const CHAIN_BREAK_DISTANCE = 0.05;
 /** Drivers continue their last sampled motion at most this long (s) before or after the samples (a long frame). */
@@ -702,7 +702,7 @@ export class ChainRig {
     this.set.track(0, this.drivers.length, o, dt);
   }
 
-  /** After a world step: the links' local rotations (one call); chains with a failed joint are placed back on their bones. */
+  /** After a world step: the links' local rotations (one call); chains with a failed joint are placed back in their drawn shape. */
   postStep(): void {
     this.prevLocal.set(this.curLocal);
     this.awake = this.links.length ? this.set.readLocal(this.firstLink, this.links.length, this.curLocal) : 0;
@@ -742,18 +742,32 @@ export class ChainRig {
     }
   }
 
-  /** Links [first, end) (one chain) at their bones as drawn, moving rigidly with the chain's anchor; shown as drawn. */
+  /**
+   * Links [first, end) (one chain) in the shape the bones are drawn in, hung from the anchor body where the physics has it
+   * (not at the bones' world matrices: while she is handled the steps run before this frame's pose is placed), moving
+   * rigidly with it; shown as drawn, so nothing visibly jumps.
+   */
   private placeChain(first: number, end: number): void {
     const D = this.driverRead.subarray(this.links[first]!.parent * BODY_STATE_FLOATS);
     const s = this.states;
+    v2.set(D[0]!, D[1]!, D[2]!);
+    q2.set(D[3]!, D[4]!, D[5]!, D[6]!);
+    const wx = D[10]!, wy = D[11]!, wz = D[12]!;
     for (let i = first; i < end; i++) {
       const l = this.links[i]!;
       const o = (i - first) * BODY_STATE_FLOATS;
-      l.bone.updateWorldMatrix(true, false);
-      writeFrame(l.bone, s, o);
+      // Joint anchor in the parent body, then the drawn rotation relative to it (as setShown).
+      v2.add(v1.copy(l.anchor).applyQuaternion(q2));
+      q2.multiply(l.via ? q1.copy(l.via).multiply(l.bone.quaternion) : q1.copy(l.bone.quaternion)).normalize();
       // v = v_anchor + w_anchor x (p - p_anchor), w = w_anchor
-      const rx = s[o]! - D[0]!, ry = s[o + 1]! - D[1]!, rz = s[o + 2]! - D[2]!;
-      const wx = D[10]!, wy = D[11]!, wz = D[12]!;
+      const rx = v2.x - D[0]!, ry = v2.y - D[1]!, rz = v2.z - D[2]!;
+      s[o] = v2.x;
+      s[o + 1] = v2.y;
+      s[o + 2] = v2.z;
+      s[o + 3] = q2.x;
+      s[o + 4] = q2.y;
+      s[o + 5] = q2.z;
+      s[o + 6] = q2.w;
       s[o + 7] = D[7]! + wy * rz - wz * ry;
       s[o + 8] = D[8]! + wz * rx - wx * rz;
       s[o + 9] = D[9]! + wx * ry - wy * rx;
