@@ -283,6 +283,65 @@ test("anchors move at the sampled speed whatever the frame/step phase: steps pla
   }
 });
 
+test("write-back draws each link's direction without its roll: twisted links do not twist the bones", async () => {
+  const e = await engine();
+  const w = world(e);
+  // Bones with non-identity rest rotations (an exported rig), hanging down from the root.
+  const c = chain(5, 0.06, [0, -1, 0]);
+  const acc = new THREE.Quaternion();
+  c.bones.forEach((bone, j) => {
+    const r = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0.3, 1, 0.2).normalize(), 0.4 + 0.3 * j);
+    bone.quaternion.copy(r);
+    // Straight down in the world: the offset in the parent bone's frame.
+    if (j > 0) bone.position.set(0, -0.06, 0).applyQuaternion(acc.clone().invert());
+    acc.multiply(r);
+  });
+  const tail = new THREE.Vector3(0, -0.06, 0).applyQuaternion(acc.clone().invert());
+  c.root.updateMatrixWorld(true);
+  const rig = new ChainRig(w, [{ parent: c.root, bones: c.bones, restLocal: c.bones.map((b) => b.quaternion.clone()), tail, links: c.bones.map(() => params({ twist: 1.2 })) }], [], [], { maxHertz: 120 });
+  rig.sample(0);
+  // Physical state: every link swung 0.3 rad about x and rolled 1 rad about its own (vertical) axis, accumulated.
+  const n = c.bones.length;
+  const states = new Float32Array(n * 13);
+  rig.readLinks(states);
+  const swing = new THREE.Quaternion();
+  const roll = new THREE.Quaternion();
+  const linkWorld = new THREE.Quaternion();
+  const axes: THREE.Vector3[] = [];
+  const pos = new THREE.Vector3(0, 1.5, 0);
+  for (let j = 0; j < n; j++) {
+    const s = states.subarray(j * 13);
+    const rest = new THREE.Quaternion(s[3], s[4], s[5], s[6]);
+    swing.setFromAxisAngle(new THREE.Vector3(1, 0, 0), 0.3 * (j + 1));
+    roll.setFromAxisAngle(new THREE.Vector3(0, 1, 0), 1.0 * (j + 1));
+    linkWorld.copy(swing).multiply(roll).multiply(rest);
+    s.set([pos.x, pos.y, pos.z, linkWorld.x, linkWorld.y, linkWorld.z, linkWorld.w, 0, 0, 0, 0, 0, 0]);
+    const axis = new THREE.Vector3(0, -1, 0).applyQuaternion(swing);
+    axes.push(axis);
+    pos.addScaledVector(axis, 0.06);
+  }
+  (rig as unknown as { set: ChainSet; firstLink: number }).set.set((rig as unknown as { firstLink: number }).firstLink, n, states);
+  rig.postStep();
+  rig.write(1);
+  c.root.updateMatrixWorld(true);
+  const restAxis = new THREE.Vector3();
+  c.bones.forEach((bone, j) => {
+    // Drawn bone direction = the link's.
+    const head = bone.getWorldPosition(new THREE.Vector3());
+    const tip = j + 1 < n ? c.bones[j + 1]!.getWorldPosition(new THREE.Vector3()) : bone.localToWorld(tail.clone());
+    const dir = tip.sub(head).normalize();
+    assert.ok(dir.distanceTo(axes[j]!) < 1e-4, `bone ${j} direction ${dir.toArray()} vs link ${axes[j]!.toArray()}`);
+    // No roll: the local rotation is the rest rotation times a swing about an axis across the bone.
+    const delta = (rig as unknown as { links: Array<{ restLocal: THREE.Quaternion; axis: THREE.Vector3 }> }).links[j]!;
+    const d = delta.restLocal.clone().invert().multiply(bone.quaternion);
+    restAxis.copy(delta.axis);
+    const twist = 2 * Math.atan2(d.x * restAxis.x + d.y * restAxis.y + d.z * restAxis.z, d.w);
+    assert.ok(Math.abs(twist) < 1e-4, `bone ${j} twist ${twist}`);
+  });
+  rig.dispose();
+  w.dispose();
+});
+
 test("a chain linked through static basis nodes (not bones) moves like the same chain of direct children", async () => {
   const e = await engine();
   const tips: THREE.Vector3[][] = [];

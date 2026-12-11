@@ -86,7 +86,9 @@ world: one dynamic capsule per bone, joined to its parent by a spherical joint (
 spring toward the bone's rest rotation; each chain hangs from a kinematic anchor that follows its parent bone with
 velocity, and kinematic capsule colliders follow body bones. Per frame: `sample(dt)` reads the driver bones once,
 `preStep(dt, end)` / `postStep()` wrap each world step (drivers interpolated by time between samples; all local rotations
-read in one call), `write(alpha)` sets the bones' local rotations interpolated between the last two steps.
+read in one call), `write(alpha)` sets the bones' local rotations interpolated between the last two steps: each
+bone swings from its rest rotation to point along its link, without the link's roll about its own axis (a spring
+bone has no twist; a strand card or ribbon skinned to a twisting chain turns into a rope).
 
 - Drives from physical quantities (`ChainLinkParams`): stiffness is the larger of a sag limit (the static droop of a
   joint holding its subtree horizontal under true gravity) and a natural frequency of the subtree's swing; damping

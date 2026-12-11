@@ -14,9 +14,10 @@
  * damping with the same effective mass (see drives()).
  *
  * Frames: a link's body frame is its bone's world frame (scale stripped), so the rotation of a link
- * relative to its parent body is the bone's local rotation and the write-back is one quaternion per
- * bone. Joint frames have z along the bone (cone axis) and coincide in the rest pose: the spring target
- * is the identity.
+ * relative to its parent body is the bone's local rotation. The write-back is one quaternion per bone: the
+ * swing from its rest rotation that points it along its link (the link's roll about its own axis is not
+ * drawn, see write()). Joint frames have z along the bone (cone axis) and coincide in the rest pose: the
+ * spring target is the identity.
  *
  * Per frame: sample(dt) reads the driver bones once (timestamped); for each fixed step, preStep(dt, end) moves the
  * drivers to their pose at the step's time (interpolated between samples), the world steps, postStep(dt) reads
@@ -182,11 +183,15 @@ interface LinkRec {
   bone: THREE.Object3D;
   /** Rest rotation relative to the parent body (the bone's rest local rotation behind any static nodes). */
   restLocal: THREE.Quaternion;
-  /** Rotation of the static nodes between the parent body's bone and this bone, or null (a direct child). */
+  /** Rotation of the static nodes between the parent body's bone and this bone, and its inverse, or null (a direct child). */
   via: THREE.Quaternion | null;
-  /** Body index in the set, and the parent's. */
+  viaInverse: THREE.Quaternion | null;
+  /** Body index in the set, and the parent's; the parent's index in the rig's links (-1: the chain's parent). */
   body: number;
   parent: number;
+  parentLink: number;
+  /** Unit bone axis (this body). */
+  axis: THREE.Vector3;
   /** Joint anchor in the parent body (m) and tail in this body (m). */
   anchor: THREE.Vector3;
   tail: THREE.Vector3;
@@ -273,6 +278,9 @@ export class ChainRig {
   private curTime = 0;
   private readonly prevLocal: Float32Array;
   private readonly curLocal: Float32Array;
+  /** Per link (x y z w): its physical and its drawn rotation relative to the chain's parent (write scratch). */
+  private readonly physRel: Float64Array;
+  private readonly drawnRel: Float64Array;
   private readonly drives: Float32Array;
   private readonly states: Float32Array;
   private readonly teleport: number;
@@ -336,6 +344,8 @@ export class ChainRig {
     this.nextDriver = new Float32Array(this.drivers.length * FRAME_FLOATS);
     this.prevLocal = new Float32Array(n * LOCAL_FLOATS);
     this.curLocal = new Float32Array(n * LOCAL_FLOATS);
+    this.physRel = new Float64Array(n * 4);
+    this.drawnRel = new Float64Array(n * 4);
     this.states = new Float32Array(Math.max(n, this.drivers.length) * BODY_STATE_FLOATS);
     // Before the first step, the shown pose (the bones as they were at build).
     this.links.forEach((l, i) => this.setShown(l, i));
@@ -437,8 +447,11 @@ export class ChainRig {
         bone,
         restLocal,
         via,
+        viaInverse: via ? via.clone().invert() : null,
         body,
         parent: parentBody,
+        parentLink: j > 0 ? this.links.length - 1 : -1,
+        axis: dir.clone(),
         anchor: anchorPos,
         tail: dir.clone().multiplyScalar(length),
         c1,
@@ -682,10 +695,18 @@ export class ChainRig {
     this.awake = this.links.length ? this.set.readLocal(this.firstLink, this.links.length, this.curLocal) : 0;
   }
 
-  /** Writes the bones' local rotations (and local matrices), interpolated at alpha (0..1) between the last two steps. */
+  /**
+   * Writes the bones' local rotations (and local matrices), interpolated at alpha (0..1) between the last two steps.
+   * Each bone is turned from its rest rotation by the swing that points it where its link points (relative to the
+   * chain's parent, through the bones above as drawn): the link's roll about its own axis (twist) is not drawn, as a
+   * spring bone has none. Capsules are round, so that roll is invisible to the physics too, but a strand card or ribbon
+   * skinned to a twisting chain turns into a rope; and twist relative to the parent is what turns the children.
+   */
   write(alpha: number): void {
     const a = this.prevLocal;
     const b = this.curLocal;
+    const phys = this.physRel;
+    const drawn = this.drawnRel;
     for (let i = 0; i < this.links.length; i++) {
       const o = i * LOCAL_FLOATS;
       let x = b[o]!;
@@ -704,10 +725,83 @@ export class ChainRig {
         w = aw + (sign * w - aw) * alpha;
       }
       const inv = 1 / Math.hypot(x, y, z, w);
+      x *= inv;
+      y *= inv;
+      z *= inv;
+      w *= inv;
       const link = this.links[i]!;
+      const p = 4 * link.parentLink;
+      const k = 4 * i;
+      // R: the link's physical rotation relative to the chain's parent (the parent link's R times the local rotation).
+      if (p >= 0) {
+        const px = phys[p]!, py = phys[p + 1]!, pz = phys[p + 2]!, pw = phys[p + 3]!;
+        const rx = pw * x + px * w + py * z - pz * y;
+        const ry = pw * y - px * z + py * w + pz * x;
+        const rz = pw * z + px * y - py * x + pz * w;
+        w = pw * w - px * x - py * y - pz * z;
+        x = rx;
+        y = ry;
+        z = rz;
+      }
+      phys[k] = x;
+      phys[k + 1] = y;
+      phys[k + 2] = z;
+      phys[k + 3] = w;
+      // M: the bone's rest frame under the bone above as drawn (D of the parent link times the rest rotation).
+      const r = link.restLocal;
+      let mx = r.x, my = r.y, mz = r.z, mw = r.w;
+      if (p >= 0) {
+        const dx = drawn[p]!, dy = drawn[p + 1]!, dz = drawn[p + 2]!, dw = drawn[p + 3]!;
+        mx = dw * r.x + dx * r.w + dy * r.z - dz * r.y;
+        my = dw * r.y - dx * r.z + dy * r.w + dz * r.x;
+        mz = dw * r.z + dx * r.y - dy * r.x + dz * r.w;
+        mw = dw * r.w - dx * r.x - dy * r.y - dz * r.z;
+      }
+      // The link's axis R a, expressed in M (rotated by M's conjugate): where the drawn bone must point.
+      const ax = link.axis.x, ay = link.axis.y, az = link.axis.z;
+      let tx = 2 * (y * az - z * ay), ty = 2 * (z * ax - x * az), tz = 2 * (x * ay - y * ax);
+      let vx = ax + w * tx + y * tz - z * ty;
+      let vy = ay + w * ty + z * tx - x * tz;
+      let vz = az + w * tz + x * ty - y * tx;
+      tx = 2 * (-my * vz + mz * vy);
+      ty = 2 * (-mz * vx + mx * vz);
+      tz = 2 * (-mx * vy + my * vx);
+      const ux = vx + mw * tx - my * tz + mz * ty;
+      const uy = vy + mw * ty - mz * tx + mx * tz;
+      const uz = vz + mw * tz - mx * ty + my * tx;
+      // S: the shortest arc from the rest axis to it (a swing, no roll), as THREE.Quaternion.setFromUnitVectors.
+      let sw = 1 + ax * ux + ay * uy + az * uz;
+      let sx: number, sy: number, sz: number;
+      if (sw < 1e-6) {
+        // Opposite: a half turn about an axis across the bone.
+        sw = 0;
+        if (Math.abs(ax) > Math.abs(az)) {
+          sx = -ay;
+          sy = ax;
+          sz = 0;
+        } else {
+          sx = 0;
+          sy = -az;
+          sz = ay;
+        }
+      } else {
+        sx = ay * uz - az * uy;
+        sy = az * ux - ax * uz;
+        sz = ax * uy - ay * ux;
+      }
+      const sn = 1 / Math.hypot(sx, sy, sz, sw);
+      sx *= sn;
+      sy *= sn;
+      sz *= sn;
+      sw *= sn;
+      // D = M S (drawn, relative to the chain's parent); the bone's local rotation L = rest S (behind any static nodes).
+      drawn[k] = mw * sx + mx * sw + my * sz - mz * sy;
+      drawn[k + 1] = mw * sy - mx * sz + my * sw + mz * sx;
+      drawn[k + 2] = mw * sz + mx * sy - my * sx + mz * sw;
+      drawn[k + 3] = mw * sw - mx * sx - my * sy - mz * sz;
       const bone = link.bone;
-      bone.quaternion.set(x * inv, y * inv, z * inv, w * inv);
-      if (link.via) bone.quaternion.premultiply(q1.copy(link.via).invert());
+      bone.quaternion.set(r.w * sx + r.x * sw + r.y * sz - r.z * sy, r.w * sy - r.x * sz + r.y * sw + r.z * sx, r.w * sz + r.x * sy - r.y * sx + r.z * sw, r.w * sw - r.x * sx - r.y * sy - r.z * sz);
+      if (link.viaInverse) bone.quaternion.premultiply(link.viaInverse);
       // Spring-bone solvers (three-vrm) switch matrixAutoUpdate off on their bones and compose the matrix themselves.
       bone.updateMatrix();
     }
