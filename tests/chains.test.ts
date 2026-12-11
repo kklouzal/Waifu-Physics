@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import * as THREE from "three";
-import { CHAIN_MASS_RATIO, ChainRig, ChainSet, loadPhysicsEngine, worldProfile, PhysicsInputError, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld } from "../src/index.js";
+import { CHAIN_MASS_RATIO, ChainRig, ChainSet, loadPhysicsEngine, worldProfile, PhysicsInputError, type ChainDef, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld } from "../src/index.js";
 
 const wasm = (name: string) => readFile(new URL(`../wasm/${name}`, import.meta.url));
 let enginePromise: Promise<PhysicsEngine> | null = null;
@@ -244,6 +244,80 @@ test("contacts: a stiff chain pressed into a collider (a skirt held in its shape
   pressed.w.dispose();
 });
 
+test("a chain branching off a link (a VRM 0.x branch) is jointed to it: the link carries it and the tree holds its shape", async () => {
+  const e = await engine();
+  // Chain A: one light 4 cm link hanging down; chain B (three heavy links) hangs sideways (-x) from a plain bone at A's
+  // tail. Jointed to A's link, B's weight is A's load: A's drive counts it and its target holds the tree in its pose
+  // (driven from A's drawn bone instead, B would weigh nothing on A and follow it kinematically).
+  const build = (withBranch: boolean) => {
+    const w = world(e, 16);
+    const a = chain(1, 0.04, [0, -1, 0]);
+    const fork = new THREE.Bone();
+    fork.name = "fork";
+    fork.position.set(0, -0.04, 0);
+    a.bones[0]!.add(fork);
+    const bones: THREE.Bone[] = [];
+    let parent: THREE.Object3D = fork;
+    for (let j = 0; j < 3; j++) {
+      const b = new THREE.Bone();
+      b.name = `branch${j}`;
+      if (j > 0) b.position.set(-0.05, 0, 0);
+      parent.add(b);
+      bones.push(b);
+      parent = b;
+    }
+    a.root.updateMatrixWorld(true);
+    const defs = [{ parent: a.root, bones: a.bones, restLocal: a.bones.map((b) => b.quaternion.clone()), tail: a.tail, links: [params({ sag: 0.3, mask: 0 })] }];
+    if (withBranch) defs.push({ parent: fork, bones, restLocal: bones.map((b) => b.quaternion.clone()), tail: new THREE.Vector3(-0.05, 0, 0), links: bones.map(() => params({ sag: 0.3, density: 1500, radius: 0.01, mask: 0 })) });
+    const rig = new ChainRig(w, defs, [], [], { maxHertz: 120 });
+    return { w, a, rig, bones };
+  };
+  const alone = build(false);
+  const kAlone = (alone.rig.driveTable()[0]!).k;
+  alone.rig.dispose();
+  alone.w.dispose();
+  const tree = build(true);
+  assert.ok(tree.rig.driveTable()[0]!.k > 5 * kAlone, `the link's drive counts the branch: k ${tree.rig.driveTable()[0]!.k} vs ${kAlone} alone`);
+  for (let i = 0; i < 180; i++) step(tree.rig, tree.w, tree.a.root);
+  const m = tree.rig.metrics();
+  assert.ok(m.finite && m.stretchMax < 0.002, `joined: stretch ${m.stretchMax} m`);
+  assert.ok(m.deviationMax < (6 * Math.PI) / 180, `holds its pose: ${(m.deviationMax * 180) / Math.PI} deg (${m.worst.stretch})`);
+  tree.rig.dispose();
+  tree.w.dispose();
+  // A hair block: five strands branching off a 45 mm link, anchored 12 cm out on a plain bone at its tail (a VRM 0.x
+  // back-hair block). Swayed: the joints hold (no recovery), the tree stays joined.
+  const w = world(e, 8);
+  const a = chain(1, 0.045, [0, -1, 0]);
+  const fork = new THREE.Bone();
+  fork.position.set(0, -0.045, 0);
+  a.bones[0]!.add(fork);
+  const defs: ChainDef[] = [{ parent: a.root, bones: a.bones, restLocal: a.bones.map((b) => b.quaternion.clone()), tail: a.tail, links: [params({ sag: 0.2, mask: 0 })] }];
+  for (let k = 0; k < 5; k++) {
+    const bones: THREE.Bone[] = [];
+    let parent: THREE.Object3D = fork;
+    for (let j = 0; j < 3; j++) {
+      const b = new THREE.Bone();
+      b.position.set(j === 0 ? 0.03 * (k - 2) : 0, -0.12, j === 0 ? 0.02 : 0);
+      parent.add(b);
+      bones.push(b);
+      parent = b;
+    }
+    defs.push({ parent: fork, bones, restLocal: bones.map((b) => b.quaternion.clone()), tail: new THREE.Vector3(0, -0.13, 0), links: bones.map(() => params({ sag: 0.3, density: 120, radius: 0.015, mask: 0 })) });
+  }
+  a.root.updateMatrixWorld(true);
+  const block = new ChainRig(w, defs, [], [], { maxHertz: 120 });
+  let stretch = 0;
+  for (let i = 0; i < 240; i++) {
+    a.root.position.x = 0.15 * Math.sin(i / 6);
+    step(block, w, a.root);
+    stretch = Math.max(stretch, block.metrics().stretchMax);
+  }
+  assert.equal(block.recoveries, 0, "no joint failed");
+  assert.ok(block.metrics().finite && stretch < 0.005, `joined: stretch ${stretch} m`);
+  block.dispose();
+  w.dispose();
+});
+
 test("contacts: a collider swept through a chain faster than the contact margin per step does not fling it", async () => {
   const e = await engine();
   for (const speed of [0.3, 6]) {
@@ -456,27 +530,6 @@ test("a heavy part on a millimetre mount holds its pose: the joint springs get t
   });
   rig.dispose();
   w.dispose();
-});
-
-test("a limit cone turned off the bone keeps it on one side: rests in its pose, swings away from the body, not into it", async () => {
-  const e = await engine();
-  // One hanging link; its cone (20 deg) is centred 20 deg toward +x off the bone: -x is closed beyond the rest pose.
-  const lean = (push: number, coneAxis: [number, number, number] | null) => {
-    const w = world(e, 16);
-    const c = chain(1, 0.1, [0, -1, 0]);
-    const link = params({ sag: 0.3, cone: (20 * Math.PI) / 180, coneAxis, acceleration: [push, 0, 0], mask: 0 });
-    const rig = new ChainRig(w, [{ parent: c.root, bones: c.bones, restLocal: c.bones.map((b) => b.quaternion.clone()), tail: c.tail, links: [link] }], [], [], { maxHertz: 120 });
-    for (let i = 0; i < 180; i++) step(rig, w, c.root);
-    const tip = c.bones[0]!.localToWorld(c.tail.clone()).sub(c.root.getWorldPosition(new THREE.Vector3()));
-    rig.dispose();
-    w.dispose();
-    return (Math.atan2(tip.x, -tip.y) * 180) / Math.PI;
-  };
-  const off: [number, number, number] = [Math.sin(Math.PI / 9), -Math.cos(Math.PI / 9), 0];
-  assert.ok(Math.abs(lean(0, off)) < 1, `rests in its pose: ${lean(0, off)} deg`);
-  assert.ok(lean(-40, off) > -2, `pushed toward the body: ${lean(-40, off)} deg (the cone's edge is the rest pose)`);
-  assert.ok(lean(40, off) > 30, `pushed away: ${lean(40, off)} deg (up to 40)`);
-  assert.ok(lean(-40, null) < -15, `a centred cone lets it go ${lean(-40, null)} deg toward the body`);
 });
 
 test("a chain linked through static basis nodes (not bones) moves like the same chain of direct children", async () => {

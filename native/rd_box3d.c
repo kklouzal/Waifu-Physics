@@ -1991,7 +1991,7 @@ static void chainClosestPoints( b3Vec3 p1, b3Vec3 q1, b3Vec3 p2, b3Vec3 q2, b3Ve
 	*c2 = b3MulAdd( p2, t, d2 );
 }
 
-// Deepest overlap (m) of segment [a, b] with radius r and the colliders of set c in slots `slots` (a link's ignored ones).
+// Summed overlap (m) of segment [a, b] with radius r and the colliders of set c in slots `slots`.
 static float chainIgnoredOverlap( const rdChains* c, uint64_t slots, b3Vec3 a, b3Vec3 b, float r )
 {
 	float deepest = 0.0f;
@@ -2006,7 +2006,7 @@ static float chainIgnoredOverlap( const rdChains* c, uint64_t slots, b3Vec3 a, b
 			continue;
 		b3Vec3 p1, p2;
 		chainClosestPoints( a, b, ca, cb, &p1, &p2 );
-		deepest = b3MaxFloat( deepest, r + cr - b3Length( b3Sub( p1, p2 ) ) );
+		deepest += b3MaxFloat( 0.0f, r + cr - b3Length( b3Sub( p1, p2 ) ) );
 	}
 	return deepest;
 }
@@ -2015,6 +2015,22 @@ static float chainIgnoredOverlap( const rdChains* c, uint64_t slots, b3Vec3 a, b
 #define RD_CHAIN_PROJECT_SLOP 0.0005f
 // Largest turn (rad) one projection applies to a link.
 #define RD_CHAIN_PROJECT_MAX_TURN 0.35f
+// A projection moves nothing it turns (the link, its chain below it and the chains branching off them) further than
+// this in one step (m): a resting overlap is taken out over a few frames instead of in one jump. A turn sized by the
+// contact point alone, near the joint, swung a 30 cm hair block's tips 80 mm in a step.
+#define RD_CHAIN_PROJECT_MAX_STEP 0.008f
+// Speed (m/s) below which a link's overlap with a collider counts as resting: the collider relative to the body the
+// chain hangs from, and the link relative to the collider.
+#define RD_CHAIN_PROJECT_REST_SPEED 0.15f
+
+// Link k hangs from link i (or is it): i is on its parent path (links only; parents precede their children).
+static bool chainInSubtree( const rdChains* c, int k, int i )
+{
+	int up = k;
+	while ( up >= 0 && up != i && c->isLink[up] )
+		up = c->parent[up];
+	return up == i;
+}
 
 // Contacts are soft (the world's contact hertz) and a chain's joint springs are stiff, so a spring pressing a link onto a
 // collider of its set (her body copies, the joints' colliders) settles centimetres inside it: a skirt held in its
@@ -2066,15 +2082,41 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_project( rdChains* c, int first, int count )
 				continue;
 			// Turning by angle moves the contact point by about lever * angle along n * (|axis| / lever).
 			float reach = axisLength;
-			float angle = b3MinFloat( ( pen - 0.5f * RD_CHAIN_PROJECT_SLOP ) / reach, RD_CHAIN_PROJECT_MAX_TURN );
-			b3Quat turn = b3MakeQuatFromAxisAngle( b3MulSV( 1.0f / axisLength, axis ), angle );
-			// Not into the body it rests on: a turn that sinks the link deeper into a collider it skips (its own carrier,
-			// e.g. a skirt panel pressed by the thigh toward the hips) is left to the soft contact.
-			if ( c->ignoreSlots[i] != 0 )
+			// Only resting overlaps: a collider still relative to the body the chain hangs from (her seated thighs under a
+			// skirt hanging from her hips), with the link resting on it. A collider moving through the link (her arm raised
+			// through a strand as she is lifted by the hand) or a link swinging into one (her hair as her body stops) is
+			// left to the soft contact: projected every step, those fought the springs and flung the strands.
+			int root = c->parent[i];
+			while ( root >= 0 && c->isLink[root] )
+				root = c->parent[root];
+			b3Vec3 vc = b3Body_GetWorldPointVelocity( c->bodies[d], pl );
+			if ( root >= 0 && b3Length( b3Sub( vc, b3Body_GetWorldPointVelocity( c->bodies[root], pl ) ) ) > RD_CHAIN_PROJECT_REST_SPEED )
+				continue;
+			if ( b3Length( b3Sub( vc, b3Body_GetWorldPointVelocity( c->bodies[i], pl ) ) ) > RD_CHAIN_PROJECT_REST_SPEED )
+				continue;
+			// The farthest point the turn moves: an end of a link in the subtree (the subtree test as in the turn below).
+			float extent = lever;
+			for ( int k = i; k < c->count; ++k )
 			{
+				if ( !c->isLink[k] || !chainInSubtree( c, k, i ) )
+					continue;
+				b3Vec3 ka, kb;
+				float kr;
+				if ( chainRoundShape( c->shapes[k], &ka, &kb, &kr ) )
+					extent = b3MaxFloat( extent, b3MaxFloat( b3Length( b3Sub( ka, anchor ) ), b3Length( b3Sub( kb, anchor ) ) ) + kr );
+			}
+			float push = pen - 0.5f * RD_CHAIN_PROJECT_SLOP;
+			float angle = b3MinFloat( b3MinFloat( push / reach, RD_CHAIN_PROJECT_MAX_STEP / extent ), RD_CHAIN_PROJECT_MAX_TURN );
+			b3Quat turn = b3MakeQuatFromAxisAngle( b3MulSV( 1.0f / axisLength, axis ), angle );
+			// Only out of the body, never into another part of it: a link pinched between two colliders (a strand between
+			// her raised arm and her back; a skirt panel pressed by the thigh toward the hips it skips) was pushed from one
+			// into the other step after step and flailed. The turn must reduce the link's summed overlap with every collider
+			// of the set (met, skipped or resting); otherwise the soft contacts share it out.
+			{
+				uint64_t all = c->slotCount >= 64 ? ~(uint64_t)0 : ( ( (uint64_t)1 << c->slotCount ) - 1 );
 				b3Vec3 ta = b3Add( anchor, b3RotateVector( turn, b3Sub( la, anchor ) ) );
 				b3Vec3 tb = b3Add( anchor, b3RotateVector( turn, b3Sub( lb, anchor ) ) );
-				if ( chainIgnoredOverlap( c, c->ignoreSlots[i], ta, tb, lr ) > chainIgnoredOverlap( c, c->ignoreSlots[i], la, lb, lr ) + RD_CHAIN_PROJECT_SLOP )
+				if ( chainIgnoredOverlap( c, all, ta, tb, lr ) > chainIgnoredOverlap( c, all, la, lb, lr ) - 0.5f * angle * reach )
 					continue;
 			}
 			b3BodyId id = c->bodies[i];
@@ -2084,9 +2126,13 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_project( rdChains* c, int first, int count )
 			b3Vec3 dw = b3Vec3_zero;
 			if ( vn < 0.0f )
 				dw = b3MulSV( 1.0f / ( lever * lever ), b3Cross( r, b3MulSV( -vn, n ) ) );
-			// The link and everything hanging from it turn together (its children's joints stay joined).
-			for ( int k = i, above = c->parent[i]; k < c->count && c->isLink[k] && c->parent[k] == above; above = k, ++k )
+			// The link and everything hanging from it turn together, its own chain and every chain branching off it (a
+			// strand rooted on a lock's link): turning only its own chain tore the branches' joints apart, and they snapped
+			// back as whips (up to 450 mm a frame at a strand tip as she was lifted by the hand).
+			for ( int k = i; k < c->count; ++k )
 			{
+				if ( !c->isLink[k] || !chainInSubtree( c, k, i ) )
+					continue;
 				b3BodyId kid = c->bodies[k];
 				b3WorldTransform kt = b3Body_GetTransform( kid );
 				b3Vec3 kp = b3Add( anchor, b3RotateVector( turn, b3Sub( kt.p, anchor ) ) );

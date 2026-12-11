@@ -83,14 +83,9 @@ export interface ChainLinkParams {
   gravityScale: number;
   /** Extra constant acceleration (m/s^2, world), e.g. an authored non-vertical gravity direction; or null. */
   acceleration: readonly [number, number, number] | null;
-  /** Joint limits (rad): cone (half-angle) about `coneAxis`, symmetric twist about the bone. */
+  /** Joint limits (rad): cone about the rest bone direction, symmetric twist about the bone. */
   cone: number;
   twist: number;
-  /**
-   * The cone's axis in the bone's rest frame (unit; default: the bone itself). A limit cone turned away from the body
-   * keeps the bone out of it whatever the contacts do (as VRChat PhysBones' rotation limits do).
-   */
-  coneAxis?: readonly [number, number, number] | null;
   friction: number;
   category: number;
   mask: number;
@@ -101,7 +96,11 @@ export interface ChainLinkParams {
 }
 
 export interface ChainDef {
-  /** The bone the chain hangs from (animated). */
+  /**
+   * The bone the chain hangs from (animated). When it hangs (through bones the rig does not simulate) from a link
+   * of another chain of the rig (a VRM 0.x branch: two chains on a bone below a strand's link), the chain is jointed
+   * to that link: the tree is one body system, the link carries the branches' weight and inertia.
+   */
   parent: THREE.Object3D;
   /**
    * Link bones, root first; each is the parent of the next, directly or through static nodes that are not bones
@@ -206,6 +205,10 @@ interface LinkRec {
   body: number;
   parent: number;
   parentLink: number;
+  /** The chain's first link (its parent is a driver, or a link of the chain it branches off). */
+  chainStart: boolean;
+  /** What it carries of the chains branching off it (its frame). */
+  loads: readonly PointLoad[];
   /** Unit bone axis (this body). */
   axis: THREE.Vector3;
   /** Joint anchor in the parent body (m) and tail in this body (m). */
@@ -228,9 +231,8 @@ interface LinkRec {
   /** Air drag at feel 1 (1/s). */
   drag: number;
   angularDrag: number;
-  /** Joint frame A in the parent body (its z: the cone axis), and frame B relative to it at rest. */
+  /** Joint frame A in the parent body (the rest relation and the cone axis). */
   frameA: THREE.Quaternion;
-  restRelation: THREE.Quaternion;
   /** Gravity's torque on the joint's subtree at rest under true gravity as she stood at build (N m, joint frame A). */
   gravityTorque: THREE.Vector3;
   /** Stiffness parts (N m/rad): from the frequency, and from the sag limit; and the own gravity scale. */
@@ -274,6 +276,15 @@ interface DriveSegment {
   mass: number;
   inertia: number;
   length: number;
+  /** What the link carries besides the rest of its chain (the links of chains branching off it), in its frame. */
+  loads?: readonly PointLoad[];
+}
+
+/** A mass (kg) with its centre (m) and its inertia about the centre (kg m^2). */
+interface PointLoad {
+  mass: number;
+  centre: THREE.Vector3;
+  inertia: number;
 }
 
 /**
@@ -290,6 +301,8 @@ function chainStiffness(
   const joints: THREE.Vector3[] = [];
   const centres: THREE.Vector3[] = [];
   const above: THREE.Quaternion[] = [];
+  // Every mass each link carries along: its own, then its loads (in the chain parent's frame).
+  const masses: PointLoad[][] = [];
   const rot = new THREE.Quaternion();
   const pos = new THREE.Vector3();
   for (let j = 0; j < n; j++) {
@@ -299,18 +312,19 @@ function chainStiffness(
     rot.multiply(r.restLocal);
     joints.push(pos.clone());
     centres.push(v2.copy(r.c1).add(r.c2).multiplyScalar(0.5).applyQuaternion(rot).add(pos).clone());
+    masses.push([{ mass: r.mass, centre: centres[j]!, inertia: r.inertia }, ...(r.loads ?? []).map((l) => ({ mass: l.mass, centre: l.centre.clone().applyQuaternion(rot).add(pos), inertia: l.inertia }))]);
   }
   const out = [];
   for (let j = 0; j < n; j++) {
     let M = 0;
     const com = new THREE.Vector3();
-    for (let i = j; i < n; i++) {
-      M += segs[i]!.mass;
-      com.addScaledVector(centres[i]!, segs[i]!.mass);
+    for (let i = j; i < n; i++) for (const m of masses[i]!) {
+      M += m.mass;
+      com.addScaledVector(m.centre, m.mass);
     }
     com.multiplyScalar(1 / M);
     let I = 0;
-    for (let i = j; i < n; i++) I += segs[i]!.inertia + segs[i]!.mass * centres[i]!.distanceToSquared(joints[j]!);
+    for (let i = j; i < n; i++) for (const m of masses[i]!) I += m.inertia + m.mass * m.centre.distanceToSquared(joints[j]!);
     const own = segs[j]!.inertia + segs[j]!.mass * centres[j]!.distanceToSquared(joints[j]!);
     const p = params[j]!;
     const lever = Math.max(com.distanceTo(joints[j]!), 0.25 * segs[j]!.length);
@@ -319,7 +333,7 @@ function chainStiffness(
     // Gravity's torque on everything the joint carries, about it, in its parent body's frame.
     const torque = new THREE.Vector3();
     if (gravity) {
-      for (let i = j; i < n; i++) torque.add(v1.copy(centres[i]!).sub(joints[j]!).cross(gravity).multiplyScalar(segs[i]!.mass));
+      for (let i = j; i < n; i++) for (const m of masses[i]!) torque.add(v1.copy(m.centre).sub(joints[j]!).cross(gravity).multiplyScalar(m.mass));
       torque.applyQuaternion(q3.copy(above[j]!).invert());
     }
     out.push({ kFrequency, kSag, inertiaSub: I, torque });
@@ -347,6 +361,8 @@ function writeFrame(o: THREE.Object3D, out: Float32Array, at: number): void {
 export class ChainRig {
   readonly set: ChainSet;
   private readonly links: LinkRec[] = [];
+  /** Chains in build order (a branch after the chain it hangs from): first link, and the bone of the body it hangs from. */
+  private readonly built: Array<{ def: ChainDef; first: number; frame: THREE.Object3D }> = [];
   private readonly drivers: DriverRec[] = [];
   private readonly firstLink: number;
   /** Driver index of the first collider, and the collider count. */
@@ -379,6 +395,8 @@ export class ChainRig {
   /** Link turns out of the rig's colliders after steps (ChainSet.project), summed. */
   projected = 0;
   private readonly linkRead: Float32Array;
+  /** Links placed back this step (recoverBroken). */
+  private readonly movedLinks: Uint8Array;
   private readonly driverRead: Float32Array;
 
   constructor(
@@ -393,10 +411,31 @@ export class ChainRig {
     this.maxHertz = options.maxHertz ?? Infinity;
     this.maxZeta = options.maxDampingRatio ?? Infinity;
     for (const chain of chains) chain.parent.updateWorldMatrix(true, false);
-    // Drivers: one anchor per distinct chain parent, then the colliders.
+    // A chain whose parent bone hangs from a link of another chain (through bones the rig does not simulate) is jointed
+    // to that link; the others hang from drivers. Built parents first.
+    const linkAt = new Map<THREE.Object3D, readonly [number, number]>();
+    chains.forEach((c, ci) => c.bones.forEach((b, j) => linkAt.set(b, [ci, j])));
+    const anchorLink = chains.map((c) => {
+      for (let node: THREE.Object3D | null = c.parent; node; node = node.parent) {
+        const at = linkAt.get(node);
+        if (at) return at;
+      }
+      return null;
+    });
+    const order: number[] = [];
+    const placed = new Set<number>();
+    const visit = (ci: number): void => {
+      if (placed.has(ci)) return;
+      placed.add(ci);
+      const at = anchorLink[ci];
+      if (at) visit(at[0]);
+      order.push(ci);
+    };
+    chains.forEach((_, ci) => visit(ci));
+    // Drivers: one anchor per distinct chain parent (chains not jointed to a link), then the colliders.
     const anchorOf = new Map<THREE.Object3D, number>();
-    for (const chain of chains) {
-      if (!anchorOf.has(chain.parent)) {
+    for (const [ci, chain] of chains.entries()) {
+      if (!anchorLink[ci] && !anchorOf.has(chain.parent)) {
         anchorOf.set(chain.parent, this.drivers.length);
         this.drivers.push({ bone: chain.parent, c1: null, c2: null, radius: 0, category: 0 });
       }
@@ -418,10 +457,23 @@ export class ChainRig {
         this.set.addDriver(frame, capsule, { category: col?.category ?? 0, mask: col?.mask ?? 0 }, col?.friction ?? 0.4);
       });
       this.firstLink = this.drivers.length;
-      for (const chain of chains) this.addChain(chain, anchorOf.get(chain.parent)!, frame);
+      const anchorBone = (ci: number) => {
+        const at = anchorLink[ci];
+        return at ? chains[at[0]]!.bones[at[1]]! : chains[ci]!.parent;
+      };
+      const geos = chains.map((c, ci) => this.chainGeometry(c, anchorBone(ci), anchorLink[ci] !== null));
+      const loads = this.floorAndLoad(chains, geos, anchorLink, order);
+      const first: number[] = new Array(chains.length).fill(-1);
+      for (const ci of order) {
+        const at = anchorLink[ci];
+        const parentLink = at ? first[at[0]]! + at[1] : -1;
+        first[ci] = this.links.length;
+        this.addChain(geos[ci]!, loads[ci]!, parentLink >= 0 ? this.firstLink + parentLink : anchorOf.get(chains[ci]!.parent)!, parentLink, frame);
+        this.built.push({ def: chains[ci]!, first: first[ci]!, frame: anchorBone(ci) });
+      }
       this.drives = new Float32Array(this.links.length * DRIVE_TUNE_FLOATS);
-      this.computeDrives(chains);
-      for (const p of pairs) this.addPair(p, chains);
+      this.computeDrives();
+      for (const p of pairs) this.addPair(p, chains, first);
     } catch (error) {
       this.set.dispose();
       throw error;
@@ -437,6 +489,7 @@ export class ChainRig {
     this.drawnRel = new Float64Array(n * 4);
     this.states = new Float32Array(Math.max(n, this.drivers.length) * BODY_STATE_FLOATS);
     this.linkRead = new Float32Array(n * BODY_STATE_FLOATS);
+    this.movedLinks = new Uint8Array(n);
     this.driverRead = new Float32Array(this.drivers.length * BODY_STATE_FLOATS);
     // Before the first step, the shown pose (the bones as they were at build).
     this.links.forEach((l, i) => this.setShown(l, i));
@@ -465,18 +518,21 @@ export class ChainRig {
     return this.links.reduce((m, l) => m + l.mass, 0);
   }
 
-  private addChain(chain: ChainDef, anchor: number, frame: Float32Array): void {
+  /**
+   * A chain's rest geometry and its capsules' own mass, relative to the bone of the body it hangs from: its parent
+   * (a driver), or the link of the chain it branches off (`branch`), through the bones in between (held as drawn).
+   */
+  private chainGeometry(chain: ChainDef, anchorBone: THREE.Object3D, branch: boolean) {
     const n = chain.bones.length;
     if (chain.restLocal.length !== n || chain.links.length !== n) throw new Error("chain rig: bones, rest rotations and link params differ in length");
-    // Geometry and the capsule's own mass first: a link's mass and inertia are floored at its child's / CHAIN_MASS_RATIO.
     const geo = [];
-    let parentScale = worldScale(chain.parent);
+    let parentScale = worldScale(anchorBone);
     for (let j = 0; j < n; j++) {
       const bone = chain.bones[j]!;
       const p = chain.links[j]!;
-      const above = j === 0 ? chain.parent : chain.bones[j - 1]!;
+      const above = j === 0 ? anchorBone : chain.bones[j - 1]!;
       for (let node = bone.parent; node !== above; node = node.parent) {
-        if (!node || (node as THREE.Bone).isBone) throw new Error(`chain rig: ${bone.name} is not linked below the previous chain bone`);
+        if (!node || ((node as THREE.Bone).isBone && !(j === 0 && branch))) throw new Error(`chain rig: ${bone.name} is not linked below the previous chain bone`);
       }
       bone.updateWorldMatrix(true, false);
       const s = worldScale(bone);
@@ -496,38 +552,92 @@ export class ChainRig {
       geo.push({ bone, p, s, length, dir, radius, c1, c2, anchorPos: bone.parent === above ? bone.position.clone().multiplyScalar(parentScale) : rel.position, via, restLocal, own, mass: own.mass, inertia: own.inertia });
       parentScale = s;
     }
-    for (let j = n - 2; j >= 0; j--) {
-      geo[j]!.mass = Math.max(geo[j]!.mass, geo[j + 1]!.mass / CHAIN_MASS_RATIO);
-      geo[j]!.inertia = Math.max(geo[j]!.inertia, geo[j + 1]!.inertia / CHAIN_MASS_RATIO);
+    return geo;
+  }
+
+  /**
+   * Mass and inertia floors over the whole tree of chains (a branch's root counts as a child of the link it hangs
+   * from), and per link the loads it carries from the chains branching off it. `order`: parents first.
+   */
+  private floorAndLoad(chains: readonly ChainDef[], geos: Array<ReturnType<ChainRig["chainGeometry"]>>, anchorLink: ReadonlyArray<readonly [number, number] | null>, order: readonly number[]): PointLoad[][][] {
+    const childrenFirst = [...order].reverse();
+    // A link's mass and inertia are floored at its child's / CHAIN_MASS_RATIO (children first: a branch floors its link).
+    // A link carrying branches gets that share of all of them together, as seen at their anchors (its own inertia about
+    // its centre then holds the branch roots, anchored off its capsule: five strands on a 45 mm link, 12 cm out, tore
+    // its joints apart with the plain ratio).
+    const branchFloor = geos.map((g) => g.map(() => ({ mass: 0, inertia: 0 })));
+    for (const ci of childrenFirst) {
+      const geo = geos[ci]!;
+      geo.forEach((g, j) => {
+        g.mass = Math.max(g.mass, branchFloor[ci]![j]!.mass);
+        g.inertia = Math.max(g.inertia, branchFloor[ci]![j]!.inertia);
+      });
+      for (let j = geo.length - 2; j >= 0; j--) {
+        geo[j]!.mass = Math.max(geo[j]!.mass, geo[j + 1]!.mass / CHAIN_MASS_RATIO);
+        geo[j]!.inertia = Math.max(geo[j]!.inertia, geo[j + 1]!.inertia / CHAIN_MASS_RATIO);
+      }
+      const at = anchorLink[ci];
+      if (at) {
+        const up = geos[at[0]]![at[1]]!;
+        const floor = branchFloor[at[0]]![at[1]]!;
+        const lever2 = geo[0]!.anchorPos.distanceToSquared(v1.copy(up.c1).add(up.c2).multiplyScalar(0.5));
+        floor.mass += geo[0]!.mass / CHAIN_MASS_RATIO;
+        floor.inertia += (geo[0]!.inertia + geo[0]!.mass * lever2) / CHAIN_MASS_RATIO;
+      }
     }
+    // Loads: every link of a branch (and what it carries), in the frame of the link it hangs from.
+    const loadsNow = (): PointLoad[][][] => {
+      const loads: PointLoad[][][] = geos.map((g) => g.map(() => []));
+      for (const ci of childrenFirst) {
+        const at = anchorLink[ci];
+        if (!at) continue;
+        const rot = new THREE.Quaternion();
+        const pos = new THREE.Vector3();
+        geos[ci]!.forEach((g, j) => {
+          pos.add(v1.copy(g.anchorPos).applyQuaternion(rot));
+          rot.multiply(g.restLocal);
+          const centre = g.c1.clone().add(g.c2).multiplyScalar(0.5).applyQuaternion(rot).add(pos);
+          loads[at[0]]![at[1]]!.push({ mass: g.mass, centre, inertia: g.inertia });
+          for (const l of loads[ci]![j]!) loads[at[0]]![at[1]]!.push({ mass: l.mass, centre: l.centre.clone().applyQuaternion(rot).add(pos), inertia: l.inertia });
+        });
+      }
+      return loads;
+    };
     // A joint's spring acts on the rotational mass of the two links it joins (their own inertias), capped at maxHertz.
     // A millimetre mount carrying a heavy part (a 14 mm root under a bat wing: its own inertia 1/20000 of the wing's
     // about the joint) needs a spring far above the cap to hold the part, so the capped spring let it hang 20-30 deg.
     // Both links of such a joint get the inertia the spring needs at CHAIN_DRIVE_HEADROOM of the cap: a tiny share of
     // what the joint carries, so the swing itself barely changes. Two passes (the carried inertia includes the floors).
     if (Number.isFinite(this.maxHertz)) {
-      const params = geo.map((g) => g.p);
       const omega2 = (2 * Math.PI * this.maxHertz * CHAIN_DRIVE_HEADROOM) ** 2;
       for (let pass = 0; pass < 2; pass++) {
-        const k = chainStiffness(geo.map((g) => ({ anchor: g.anchorPos, restLocal: g.restLocal, c1: g.c1, c2: g.c2, mass: g.mass, inertia: g.inertia, length: g.length })), params);
-        for (let j = 0; j < n; j++) {
-          // rotMass = 1 / (1 / I_j + 1 / I_parent) >= k / omega^2 when both are >= 2 k / omega^2 (a root's parent is kinematic).
-          const need = (j === 0 ? 1 : 2) * Math.max(k[j]!.kFrequency, k[j]!.kSag) / omega2;
-          geo[j]!.inertia = Math.max(geo[j]!.inertia, need);
-          if (j > 0) geo[j - 1]!.inertia = Math.max(geo[j - 1]!.inertia, need);
+        const loads = loadsNow();
+        for (const ci of order) {
+          const geo = geos[ci]!;
+          const at = anchorLink[ci];
+          const k = chainStiffness(geo.map((g, j) => ({ anchor: g.anchorPos, restLocal: g.restLocal, c1: g.c1, c2: g.c2, mass: g.mass, inertia: g.inertia, length: g.length, loads: loads[ci]![j]! })), chains[ci]!.links);
+          for (let j = 0; j < geo.length; j++) {
+            // rotMass = 1 / (1 / I_j + 1 / I_parent) >= k / omega^2 when both are >= 2 k / omega^2 (a root's parent is
+            // kinematic, unless the chain branches off a link).
+            const need = (j === 0 && !at ? 1 : 2) * Math.max(k[j]!.kFrequency, k[j]!.kSag) / omega2;
+            geo[j]!.inertia = Math.max(geo[j]!.inertia, need);
+            const up = j > 0 ? geo[j - 1]! : at ? geos[at[0]]![at[1]]! : null;
+            if (up) up.inertia = Math.max(up.inertia, need);
+          }
         }
       }
     }
+    return loadsNow();
+  }
+
+  /** Creates a chain's links (geometry and floors from chainGeometry / floorAndLoad), hung from body `anchor`. */
+  private addChain(geo: ReturnType<ChainRig["chainGeometry"]>, loads: PointLoad[][], anchor: number, anchorLink: number, frame: Float32Array): void {
+    const n = geo.length;
     let parentBody = anchor;
     for (let j = 0; j < n; j++) {
       const { bone, p, length, dir, radius, c1, c2, anchorPos, via, restLocal, own, mass, inertia } = geo[j]!;
       const align = new THREE.Quaternion().setFromUnitVectors(Z, dir);
-      // Joint frame A carries the cone (its z); frame B the bone. At rest B relative to A is restRelation (identity
-      // when the cone is centred on the bone); the twist window is centred on its twist.
-      const coneAlign = p.coneAxis ? new THREE.Quaternion().setFromUnitVectors(Z, v1.set(p.coneAxis[0], p.coneAxis[1], p.coneAxis[2]).normalize()) : align;
-      const frameA = new THREE.Quaternion().copy(restLocal).multiply(coneAlign);
-      const restRelation = coneAlign.clone().invert().multiply(align).normalize();
-      const twist0 = 2 * Math.atan2(restRelation.w < 0 ? -restRelation.z : restRelation.z, Math.abs(restRelation.w));
+      const frameA = new THREE.Quaternion().copy(restLocal).multiply(align);
       writeFrame(bone, frame, 0);
       const force = p.acceleration ? [p.acceleration[0] * mass, p.acceleration[1] * mass, p.acceleration[2] * mass] : null;
       const body = this.set.addLink({
@@ -544,8 +654,8 @@ export class ChainRig {
         frameA: [anchorPos.x, anchorPos.y, anchorPos.z, frameA.x, frameA.y, frameA.z, frameA.w],
         frameB: [0, 0, 0, align.x, align.y, align.z, align.w],
         cone: p.cone,
-        twistLo: Math.max(-3.1, twist0 - p.twist),
-        twistHi: Math.min(3.1, twist0 + p.twist),
+        twistLo: -p.twist,
+        twistHi: p.twist,
         hertz: 0,
         dampingRatio: 0,
         force,
@@ -564,7 +674,9 @@ export class ChainRig {
         viaInverse: via ? via.clone().invert() : null,
         body,
         parent: parentBody,
-        parentLink: j > 0 ? this.links.length - 1 : -1,
+        parentLink: j > 0 ? this.links.length - 1 : anchorLink,
+        chainStart: j === 0,
+        loads: loads[j]!,
         axis: dir.clone(),
         anchor: anchorPos,
         tail: dir.clone().multiplyScalar(length),
@@ -584,7 +696,6 @@ export class ChainRig {
         kSag: 0,
         gravityTorque: new THREE.Vector3(),
         frameA,
-        restRelation,
         gravityScale: p.gravityScale
       });
       for (const other of p.ignore ?? []) this.set.ignore(body, other);
@@ -615,17 +726,16 @@ export class ChainRig {
    * the rest geometry (subtree mass M_sub, its centre's distance r_sub from the joint, its inertia I_sub about
    * the joint).
    */
-  private computeDrives(chains: readonly ChainDef[]): void {
-    let at = 0;
-    for (const chain of chains) {
+  private computeDrives(): void {
+    for (const { def: chain, first, frame } of this.built) {
       const n = chain.bones.length;
-      const recs = this.links.slice(at, at + n);
-      // True gravity in the chain parent's frame as she stands now (at build).
-      chain.parent.updateWorldMatrix(true, false);
-      chain.parent.matrixWorld.decompose(v3, q2, s1);
+      const recs = this.links.slice(first, first + n);
+      // True gravity in the frame of the body the chain hangs from, as she stands now (at build).
+      frame.updateWorldMatrix(true, false);
+      frame.matrixWorld.decompose(v3, q2, s1);
       const gravity = new THREE.Vector3(0, -CHAIN_GRAVITY, 0).applyQuaternion(q2.normalize().invert());
       const k = chainStiffness(
-        recs.map((r) => ({ anchor: r.anchor, restLocal: r.restLocal, c1: r.c1, c2: r.c2, mass: r.mass, inertia: r.inertia, length: r.tail.length() })),
+        recs.map((r) => ({ anchor: r.anchor, restLocal: r.restLocal, c1: r.c1, c2: r.c2, mass: r.mass, inertia: r.inertia, length: r.tail.length(), loads: r.loads })),
         chain.links,
         gravity
       );
@@ -638,9 +748,8 @@ export class ChainRig {
         r.inertiaSub = k[j]!.inertiaSub;
         r.gravityTorque.copy(k[j]!.torque).applyQuaternion(q1.copy(r.frameA).invert());
         r.zeta = p.zeta;
-        r.rotMass = 1 / (1 / r.inertia + (j > 0 ? 1 / recs[j - 1]!.inertia : 0));
+        r.rotMass = 1 / (1 / r.inertia + (r.parentLink >= 0 ? 1 / this.links[r.parentLink]!.inertia : 0));
       });
-      at += n;
     }
     this.applyFeel();
   }
@@ -672,7 +781,6 @@ export class ChainRig {
       const angle = Math.min(v1.length(), CHAIN_SAG_COMPENSATION);
       if (angle > 1e-9) q1.setFromAxisAngle(v1.normalize(), angle);
       else q1.identity();
-      q1.multiply(l.restRelation);
       this.drives[d + 5] = q1.x;
       this.drives[d + 6] = q1.y;
       this.drives[d + 7] = q1.z;
@@ -693,12 +801,10 @@ export class ChainRig {
     return this.links.map((l, i) => ({ bone: l.bone.name, hertz: this.drives[DRIVE_TUNE_FLOATS * i]!, dampingRatio: this.drives[DRIVE_TUNE_FLOATS * i + 1]!, k: ChainRig.stiffness(l, this.feelNow.gravity) * this.feelNow.stiffness, mass: l.mass }));
   }
 
-  private addPair(p: ChainPairDef, chains: readonly ChainDef[]): void {
+  private addPair(p: ChainPairDef, chains: readonly ChainDef[], first: readonly number[]): void {
     const linkIndex = ([c, j]: readonly [number, number]) => {
-      let at = 0;
-      for (let i = 0; i < c; i++) at += chains[i]!.bones.length;
       if (c >= chains.length || j >= chains[c]!.bones.length) throw new Error("chain rig: pair end out of range");
-      return at + j;
+      return first[c]! + j;
     };
     const a = this.links[linkIndex(p.a)]!;
     const b = this.links[linkIndex(p.b)]!;
@@ -837,14 +943,22 @@ export class ChainRig {
     const D = this.driverRead;
     this.set.read(this.firstLink, n, L);
     this.set.read(0, this.drivers.length, D);
+    // Chains are contiguous and follow the chain they branch off: a branch of a chain placed back is placed with it.
+    const moved = this.movedLinks;
+    moved.fill(0);
     let start = 0;
     let broken = false;
     for (let i = 0; i <= n; i++) {
-      if (i === n || (i > start && this.links[i]!.parentLink < 0)) {
-        if (broken) this.placeChain(start, i);
+      if (i === n || (i > start && this.links[i]!.chainStart)) {
+        if (broken) {
+          this.placeChain(start, i);
+          moved.fill(1, start, i);
+        }
         start = i;
         broken = false;
         if (i === n) break;
+        const up = this.links[i]!.parentLink;
+        if (up >= 0 && moved[up]) broken = true;
       }
       if (broken) continue;
       const l = this.links[i]!;
@@ -868,7 +982,8 @@ export class ChainRig {
    * rigidly with it; shown as drawn, so nothing visibly jumps.
    */
   private placeChain(first: number, end: number): void {
-    const D = this.driverRead.subarray(this.links[first]!.parent * BODY_STATE_FLOATS);
+    const up = this.links[first]!.parentLink;
+    const D = up >= 0 ? this.linkRead.subarray(up * BODY_STATE_FLOATS) : this.driverRead.subarray(this.links[first]!.parent * BODY_STATE_FLOATS);
     const s = this.states;
     v2.set(D[0]!, D[1]!, D[2]!);
     q2.set(D[3]!, D[4]!, D[5]!, D[6]!);
@@ -897,6 +1012,8 @@ export class ChainRig {
       this.setShown(l, i);
     }
     this.set.set(this.firstLink + first, end - first, s);
+    // Its branches are placed from these states.
+    this.linkRead.set(s.subarray(0, (end - first) * BODY_STATE_FLOATS), first * BODY_STATE_FLOATS);
     this.recoveries++;
   }
 
