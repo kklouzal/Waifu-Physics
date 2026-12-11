@@ -232,35 +232,52 @@ test("contacts: a collider swept through a chain faster than the contact margin 
   }
 });
 
-test("steps before the frame's sample continue the anchor's sampled motion: no stop-and-jump when frames take 0 or 2 steps", async () => {
+test("anchors move at the sampled speed whatever the frame/step phase: steps placed by the fixed-step clock", async () => {
   const e = await engine();
-  for (const extrapolate of [false, true]) {
+  // Frame deltas (in steps) and whether the steps run before the frame's sample (a grab stepping at its own stage) or
+  // after it; each step ends `acc` before the frame time (a fixed-step accumulator as the physics scene's).
+  const cases = [
+    { name: "0/2 steps, early", deltas: [0.4, 1.6], early: true, hold: false },
+    { name: "0/2 steps, early, holding the sample", deltas: [0.4, 1.6], early: true, hold: true },
+    { name: "144 Hz, late", deltas: [60 / 144], early: false, hold: false },
+    { name: "60 Hz jittered, late", deltas: [0.97, 1.05, 0.99, 1.02, 0.96, 1.01], early: false, hold: false }
+  ];
+  for (const c of cases) {
     const w = world(e, 8);
-    const c = chain(2, 0.05, [0, -1, 0]);
-    const rig = rigFor(w, c);
+    const ch = chain(2, 0.05, [0, -1, 0]);
+    const rig = rigFor(w, ch);
     const v = 1;
     const speeds: number[] = [];
     const state = new Float32Array(13);
     let t = 0;
+    let acc = 0;
+    let since = 0;
     rig.sample(0);
-    // Frames alternate 0 and 2 steps (the steps run before each frame's sample, as at the grab stage).
-    for (let frame = 0; frame < 40; frame++) {
-      const steps = frame % 2 ? 2 : 0;
-      for (let k = 0; k < steps; k++) {
-        rig.preStep(DT, extrapolate);
+    const steps = () => {
+      while (acc >= DT - 1e-12) {
+        acc -= DT;
+        rig.preStep(DT, c.hold ? 0 : since - acc);
         w.step(DT);
         rig.postStep();
         rig.set.read(0, 1, state);
-        if (frame > 4) speeds.push(state[7]!);
+        if (t > 6 * DT) speeds.push(state[7]!);
       }
-      t += DT;
-      c.root.position.x = v * t;
-      c.root.updateMatrixWorld(true);
-      rig.sample(DT);
+    };
+    for (let frame = 0; frame < 60; frame++) {
+      const delta = c.deltas[frame % c.deltas.length]! * DT;
+      t += delta;
+      acc += delta;
+      since += delta;
+      if (c.early) steps();
+      ch.root.position.x = v * t;
+      ch.root.updateMatrixWorld(true);
+      rig.sample(since);
+      since = 0;
+      if (!c.early) steps();
     }
     const spread = Math.max(...speeds) - Math.min(...speeds);
-    if (extrapolate) assert.ok(spread < 0.05 * v, `extrapolated anchor speeds ${Math.min(...speeds)}..${Math.max(...speeds)}`);
-    else assert.ok(spread > 0.5 * v, "holding the last sample stops and jumps (the case extrapolation removes)");
+    if (c.hold) assert.ok(spread > 0.5 * v, `${c.name}: holding the last sample stops and jumps (the case the clock removes)`);
+    else assert.ok(spread < 0.02 * v, `${c.name}: anchor speeds ${Math.min(...speeds)}..${Math.max(...speeds)}`);
     rig.dispose();
     w.dispose();
   }

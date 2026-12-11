@@ -85,7 +85,7 @@ Sphere queries (keeping many points out of a world, e.g. spring-bone tails of ha
 world: one dynamic capsule per bone, joined to its parent by a spherical joint (cone and twist limits) with a
 spring toward the bone's rest rotation; each chain hangs from a kinematic anchor that follows its parent bone with
 velocity, and kinematic capsule colliders follow body bones. Per frame: `sample(dt)` reads the driver bones once,
-`preStep(dt)` / `postStep()` wrap each world step (drivers interpolated by time between samples; all local rotations
+`preStep(dt, end)` / `postStep()` wrap each world step (drivers interpolated by time between samples; all local rotations
 read in one call), `write(alpha)` sets the bones' local rotations interpolated between the last two steps.
 
 - Drives from physical quantities (`ChainLinkParams`): stiffness is the larger of a sag limit (the static droop of a
@@ -107,9 +107,12 @@ read in one call), `write(alpha)` sets the bones' local rotations interpolated b
   body moved a collider over the joint), and, against capsules and spheres, while the link's axis is inside the
   shape and the two move at a tunnelling speed relative to each other (a body collider that passed the contact
   margin in one step). The link passes and is pushed out once shallow or slow (a settled overlap is resolved).
-- `preStep(dt, extrapolate)`: steps that run before the frame's sample (a grab stepping at its own stage)
-  continue the last sampled motion to the step's time instead of holding the sample, so frames of 0 or 2 steps
-  do not stop and then jump the anchors.
+- `preStep(dt, end)`: `end` is when the step ends relative to the last sample (s), from the caller's fixed-step
+  clock (a step ends `accumulator` before the frame time: `-accumulator` after the frame's sample, up to a frame
+  later for steps that run before it, e.g. a grab stepping at its own stage, which continue the last sampled
+  motion). Drivers move at their sampled speed whatever the phase of the steps against the frames (0 or 2 steps a
+  frame at 60 Hz, one every few frames at 120-165 Hz), and `write(alpha)` with alpha = accumulator / dt then shows
+  the state a step behind the frame time every frame.
 - A chain's bones may be linked through static nodes that are not bones (an exported rig's basis nodes between two
   bones): joint anchors and rest relations come from world matrices and the write-back is relative to that node.
 - Colliders that follow bones can be excluded per link (`ChainLinkParams.ignoreColliders`, filter pairs inside the

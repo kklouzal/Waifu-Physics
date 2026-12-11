@@ -18,7 +18,7 @@
  * bone. Joint frames have z along the bone (cone axis) and coincide in the rest pose: the spring target
  * is the identity.
  *
- * Per frame: sample(dt) reads the driver bones once (timestamped); for each fixed step, preStep(dt) moves the
+ * Per frame: sample(dt) reads the driver bones once (timestamped); for each fixed step, preStep(dt, end) moves the
  * drivers to their pose at the step's time (interpolated between samples), the world steps, postStep(dt) reads
  * all local rotations in one call; write(alpha) sets the bones, interpolated between the last two steps. No
  * per-frame allocation.
@@ -41,6 +41,8 @@ export const CHAIN_MASS_RATIO = 4;
  * cards and skirt panels have width (a card a quarter as wide as long: 6%; a square panel: 100%).
  */
 export const CHAIN_AXIAL_INERTIA = 0.25;
+/** Drivers continue their last sampled motion at most this long (s) before or after the samples (a long frame). */
+export const CHAIN_MAX_EXTRAPOLATION = 0.1;
 
 /** Physical parameters of one link and the joint to its parent. */
 export interface ChainLinkParams {
@@ -266,12 +268,9 @@ export class ChainRig {
   private readonly curDriver: Float32Array;
   private readonly stepDriver: Float32Array;
   private readonly nextDriver: Float32Array;
-  /** Times (s, rig clock) of the last two samples and of the last step's end. */
+  /** Times (s, rig clock) of the last two samples. */
   private prevTime = 0;
   private curTime = 0;
-  private stepTime = 0;
-  /** The next step starts the physics clock at the sample time. */
-  private stepSync = true;
   private readonly prevLocal: Float32Array;
   private readonly curLocal: Float32Array;
   private readonly drives: Float32Array;
@@ -589,8 +588,7 @@ export class ChainRig {
     if (!this.sampled) {
       this.curDriver.set(next);
       this.prevDriver.set(next);
-      this.prevTime = this.curTime = this.stepTime;
-      this.stepSync = true;
+      this.prevTime = this.curTime;
       this.sampled = true;
       return;
     }
@@ -628,32 +626,26 @@ export class ChainRig {
     if (this.links.length) this.set.set(this.firstLink, this.links.length, s);
     for (let i = 0; i < this.drivers.length; i++) writeFrame(this.drivers[i]!.bone, this.curDriver, i * FRAME_FLOATS);
     this.prevDriver.set(this.curDriver);
-    this.prevTime = this.curTime = this.stepTime;
-    this.stepSync = true;
+    this.prevTime = this.curTime;
     this.links.forEach((l, i) => this.setShown(l, i));
     this.sampled = true;
     this.resets++;
   }
 
   /**
-   * Before a world step of dt: drivers move to their pose at the step's end time, interpolated between the last two
-   * samples by time, so their velocities are smooth whatever the phase of the steps against the frames (the world
-   * may take 0, 1 or 2 steps in a frame). Past the last sample: with `extrapolate` (steps that run before the frame's
-   * sample is taken, e.g. while the grab steps at its stage) the drivers continue the last sampled motion by up to one
-   * sample interval, so a frame of 0 or 2 steps does not stop and then jump them (a jerk that whipped short stiff links);
-   * otherwise they hold the last sample.
+   * Before a world step of dt ending at `end` (s, relative to the last sample's time): drivers move to their pose at
+   * that time, interpolated between the last two samples, so their velocities are smooth whatever the phase of the
+   * steps against the frames (the world may take 0, 1 or 2 steps in a frame, or one every few frames at high display
+   * rates). The caller's fixed-step clock gives `end`: a step ends `accumulator` before the frame time it is taken for,
+   * so steps after the frame's sample end at -accumulator (<= 0); steps that run before the frame's sample (a grab
+   * stepping at its own stage) end up to one frame after the last sample, and the drivers continue the last sampled
+   * motion (at most CHAIN_MAX_EXTRAPOLATION either way). The scene's interpolation alpha then shows the state a step behind the
+   * frame time, at the same lag every frame.
    */
-  preStep(dt: number, extrapolate = false): void {
-    // After a placement the first step ends at the sample (physics time starts where the pose was taken).
-    if (this.stepSync) {
-      this.stepTime = this.curTime - dt;
-      this.stepSync = false;
-    }
-    this.stepTime += dt;
+  preStep(dt: number, end = 0): void {
     const span = this.curTime - this.prevTime;
-    // Physics and frame time drift apart only through dropped time (a long frame): resynchronise.
-    if (Math.abs(this.stepTime - this.curTime) > 2 * dt + span) this.stepTime = this.curTime;
-    const u = span > 0 ? Math.min(Math.max((this.stepTime - this.prevTime) / span, 0), extrapolate ? 2 : 1) : 1;
+    // u: 0 at the previous sample, 1 at the last one; the motion continued linearly before and after (a frame at most).
+    const u = span > 0 ? 1 + Math.min(Math.max(end, -CHAIN_MAX_EXTRAPOLATION), CHAIN_MAX_EXTRAPOLATION) / span : 1;
     const a = this.prevDriver;
     const b = this.curDriver;
     const o = this.stepDriver;
@@ -664,9 +656,9 @@ export class ChainRig {
       o[f + 2] = a[f + 2]! + (b[f + 2]! - a[f + 2]!) * u;
       q1.set(a[f + 3]!, a[f + 4]!, a[f + 5]!, a[f + 6]!);
       q2.set(b[f + 3]!, b[f + 4]!, b[f + 5]!, b[f + 6]!);
-      if (u <= 1) q1.slerp(q2, u);
+      if (u >= 0 && u <= 1) q1.slerp(q2, u);
       else {
-        // (q_b q_a^-1)^(u - 1) q_b: the last interval's world-frame rotation continued (shortest arc).
+        // (q_b q_a^-1)^(u - 1) q_b: the last interval's world-frame rotation continued (shortest arc), either way.
         q3.copy(q1).invert().premultiply(q2);
         if (q3.w < 0) q3.set(-q3.x, -q3.y, -q3.z, -q3.w);
         const angle = 2 * Math.acos(Math.min(1, q3.w));
