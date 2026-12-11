@@ -532,6 +532,28 @@ test("a heavy part on a millimetre mount holds its pose: the joint springs get t
   w.dispose();
 });
 
+test("a rest offset turns a link's spring target: it settles turned, on its spring, and back when cleared", async () => {
+  const e = await engine();
+  const w = world(e, 16);
+  const c = chain(1, 0.1, [0, -1, 0]);
+  const rig = rigFor(w, c, { sag: 0.05, mask: 0 });
+  const lean = () => {
+    const tip = c.bones[0]!.localToWorld(c.tail.clone()).sub(c.root.getWorldPosition(new THREE.Vector3()));
+    return (Math.atan2(tip.x, -tip.y) * 180) / Math.PI;
+  };
+  for (let i = 0; i < 60; i++) step(rig, w, c.root);
+  assert.ok(Math.abs(lean()) < 1, `rests in its pose: ${lean()} deg`);
+  // 25 deg toward +x in the bone's rest frame (the tail along -y).
+  rig.setRestOffsets(() => new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), (25 * Math.PI) / 180));
+  for (let i = 0; i < 120; i++) step(rig, w, c.root);
+  assert.ok(Math.abs(lean() - 25) < 2, `settles on the turned target: ${lean()} deg`);
+  rig.setRestOffsets(() => null);
+  for (let i = 0; i < 120; i++) step(rig, w, c.root);
+  assert.ok(Math.abs(lean()) < 1, `back in its pose: ${lean()} deg`);
+  rig.dispose();
+  w.dispose();
+});
+
 test("a chain linked through static basis nodes (not bones) moves like the same chain of direct children", async () => {
   const e = await engine();
   const tips: THREE.Vector3[][] = [];

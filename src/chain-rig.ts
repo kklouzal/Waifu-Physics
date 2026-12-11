@@ -231,8 +231,11 @@ interface LinkRec {
   /** Air drag at feel 1 (1/s). */
   drag: number;
   angularDrag: number;
-  /** Joint frame A in the parent body (the rest relation and the cone axis). */
+  /** Joint frame A in the parent body (the rest relation and the cone axis), and frame B's rotation in the bone. */
   frameA: THREE.Quaternion;
+  align: THREE.Quaternion;
+  /** The spring target's turn off the rest pose (joint frame A; identity: the styled rest). */
+  restOffset: THREE.Quaternion;
   /** Gravity's torque on the joint's subtree at rest under true gravity as she stood at build (N m, joint frame A). */
   gravityTorque: THREE.Vector3;
   /** Stiffness parts (N m/rad): from the frequency, and from the sag limit; and the own gravity scale. */
@@ -696,6 +699,8 @@ export class ChainRig {
         kSag: 0,
         gravityTorque: new THREE.Vector3(),
         frameA,
+        align,
+        restOffset: new THREE.Quaternion(),
         gravityScale: p.gravityScale
       });
       for (const other of p.ignore ?? []) this.set.ignore(body, other);
@@ -781,12 +786,33 @@ export class ChainRig {
       const angle = Math.min(v1.length(), CHAIN_SAG_COMPENSATION);
       if (angle > 1e-9) q1.setFromAxisAngle(v1.normalize(), angle);
       else q1.identity();
+      q1.multiply(l.restOffset);
       this.drives[d + 5] = q1.x;
       this.drives[d + 6] = q1.y;
       this.drives[d + 7] = q1.z;
       this.drives[d + 8] = q1.w;
     });
     if (this.links.length) this.set.tune(this.firstLink, this.links.length, this.drives);
+  }
+
+  /**
+   * Turns links' spring targets off their styled rest (a styled pose that lies inside the body): `offsetOf(bone)` gives
+   * the turn in the bone's rest frame (applied to the rest direction), null for none, undefined to keep it. Only the
+   * target moves (no joint limit): the link swings there on its spring. Callers move offsets gradually.
+   */
+  setRestOffsets(offsetOf: (bone: THREE.Object3D) => THREE.Quaternion | null | undefined): void {
+    for (const l of this.links) {
+      const offset = offsetOf(l.bone);
+      if (offset === undefined) continue;
+      if (offset === null) {
+        l.restOffset.identity();
+        continue;
+      }
+      if (!(Math.abs(offset.lengthSq() - 1) < 1e-3)) throw new Error(`chain rig: invalid rest offset for ${l.bone.name}`);
+      // In joint frame A (rest local x align): align^-1 offset align.
+      l.restOffset.copy(l.align).invert().multiply(offset).multiply(l.align).normalize();
+    }
+    this.applyFeel();
   }
 
   /** Live feel multipliers (owner-tunable): stiffness and damping scale every joint's drive. */
