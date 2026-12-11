@@ -12,7 +12,7 @@
  */
 import * as THREE from "three";
 import { BODY_STATE_FLOATS, DRIVE_FLOATS, FRAME_FLOATS, type CollisionFilter, type PhysicsWorld } from "./engine.js";
-import { overlappingPairs, segmentDistance, type BodyName, type RagdollSpec } from "./humanoid-ragdoll.js";
+import { capsuleWorld, overlappingPairs, segmentDistance, type RagdollSpec } from "./humanoid-ragdoll.js";
 
 export const GRAVITY = 9.81;
 export const LOAD_FACTOR_CAP = 8;
@@ -415,7 +415,7 @@ export class Ragdoll {
    */
   support(frame: Float32Array, strength: number, dt: number, hertz = 3): void {
     const mg = this.mass * GRAVITY;
-    const hips = this.spec.index.get("hips" as BodyName) ?? 0;
+    const hips = this.spec.index.get("hips") ?? 0;
     const k = Math.sqrt(this.mass / this.masses[hips]!);
     if (this.supportPin < 0) {
       if (strength <= 0) return;
@@ -446,8 +446,7 @@ export class Ragdoll {
     const q = new THREE.Quaternion();
     for (let i = 0; i < n; i++) {
       this.bodyPose(i, p, q);
-      const b = this.spec.bodies[i]!;
-      ends.push([b.c1.clone().multiplyScalar(this.scale).applyQuaternion(q).add(p), b.c2.clone().multiplyScalar(this.scale).applyQuaternion(q).add(p), b.radius * this.scale]);
+      ends.push(capsuleWorld(this.spec, i, p, q, this.scale));
     }
     let added = 0;
     for (let i = 0; i < n; i++) {

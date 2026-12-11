@@ -26,7 +26,7 @@ _rd_sphere_query,\
 _rd_chains_create,_rd_chains_io,_rd_chains_destroy,_rd_chains_add_driver,_rd_chains_add_link,_rd_chains_add_pair,_rd_chains_ignore,_rd_chains_ignore_own,\
 _rd_chains_tune,_rd_chains_track,_rd_chains_set,_rd_chains_read,_rd_chains_read_local,_rd_chains_masses,_rd_chains_project,_rd_chains_soft_own,_rd_world_profile"
 # -ffp-contract=off: upstream's determinism flag. gnu17: Box3D uses nanosleep (CMake's default C extensions).
-COMMON=(-O3 -std=gnu17 -ffp-contract=off -DNDEBUG -I"$B3/include" -I"$B3/src" -ffile-prefix-map="$ROOT"=.
+COMMON=(-O3 -std=gnu17 -ffp-contract=off -DNDEBUG -I"$B3/include" -I"$B3/src" -ffile-prefix-map="$ROOT=."
   -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=16MB
   -sEXPORTED_FUNCTIONS="$EXPORTS" -sEXPORTED_RUNTIME_METHODS=HEAPF32 -sFILESYSTEM=0 -sASSERTIONS=0)
 # One loader (box3d.mjs) serves both modules: they share imports and exports, and the loader is given the

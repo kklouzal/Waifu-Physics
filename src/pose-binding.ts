@@ -89,7 +89,7 @@ export class PoseBinding {
       const isKey = m !== undefined && spec.bodies[m.body]!.bone === boneName(bones, node);
       this.items.push({
         bone: node,
-        body: isKey ? m!.body : -1,
+        body: isKey ? m.body : -1,
         oq: m?.oq ?? new THREE.Quaternion(),
         op: m?.op ?? new THREE.Vector3(),
         parent: node.parent ? (indexOf.get(node.parent) ?? -1) : -1,

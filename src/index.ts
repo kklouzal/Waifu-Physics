@@ -68,6 +68,7 @@ export {
   CHAIN_BREAK_DISTANCE,
   CHAIN_MAX_EXTRAPOLATION,
   CHAIN_DRIVE_HEADROOM,
+  CHAIN_SAG_COMPENSATION,
   ChainRig,
   type ChainColliderDef,
   type ChainDef,

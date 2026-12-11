@@ -467,13 +467,13 @@ export class ChainRig {
       };
       const geos = chains.map((c, ci) => this.chainGeometry(c, anchorBone(ci), anchorLink[ci] !== null));
       const loads = this.floorAndLoad(chains, geos, anchorLink, order);
-      const first: number[] = new Array(chains.length).fill(-1);
+      const first = new Array<number>(chains.length).fill(-1);
       for (const ci of order) {
         const at = anchorLink[ci];
         const parentLink = at ? first[at[0]]! + at[1] : -1;
         first[ci] = this.links.length;
         this.addChain(geos[ci]!, loads[ci]!, parentLink >= 0 ? this.firstLink + parentLink : anchorOf.get(chains[ci]!.parent)!, parentLink, frame);
-        this.built.push({ def: chains[ci]!, first: first[ci]!, frame: anchorBone(ci) });
+        this.built.push({ def: chains[ci]!, first: first[ci], frame: anchorBone(ci) });
       }
       this.drives = new Float32Array(this.links.length * DRIVE_TUNE_FLOATS);
       this.computeDrives();
@@ -1107,9 +1107,9 @@ export class ChainRig {
       // The link's axis R a, expressed in M (rotated by M's conjugate): where the drawn bone must point.
       const ax = link.axis.x, ay = link.axis.y, az = link.axis.z;
       let tx = 2 * (y * az - z * ay), ty = 2 * (z * ax - x * az), tz = 2 * (x * ay - y * ax);
-      let vx = ax + w * tx + y * tz - z * ty;
-      let vy = ay + w * ty + z * tx - x * tz;
-      let vz = az + w * tz + x * ty - y * tx;
+      const vx = ax + w * tx + y * tz - z * ty;
+      const vy = ay + w * ty + z * tx - x * tz;
+      const vz = az + w * tz + x * ty - y * tx;
       tx = 2 * (-my * vz + mz * vy);
       ty = 2 * (-mz * vx + mx * vz);
       tz = 2 * (-mx * vy + my * vx);

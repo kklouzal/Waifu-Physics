@@ -141,7 +141,7 @@ export interface RagdollSpec {
   crown: number;
   /** Lowest sole height (root units, root-local y). */
   soleY: number;
-  /** Required bones that are missing (the spec is empty when any is). */
+  /** Always empty: a rig missing a required bone throws RagdollSpecError instead (kept for API compatibility). */
   missing: string[];
 }
 

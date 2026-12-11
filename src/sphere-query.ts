@@ -157,7 +157,7 @@ export class SphereQueryBatch {
     const haveFrom = from !== undefined;
     if (haveFrom) toLocal(qx, qy, qz, qw, from.x - px, from.y - py, from.z - pz, fromLocal);
     const kind = s[o]!;
-    let nx = 0, ny = 1, nz = 0, d = 0, sep = 0;
+    let nx = 0, ny = 1, nz = 0, d: number, sep: number;
     if (kind === SHAPE_BOX) {
       const cx = s[o + 8]!, cy = s[o + 9]!, cz = s[o + 10]!;
       const hx = s[o + 11]!, hy = s[o + 12]!, hz = s[o + 13]!;

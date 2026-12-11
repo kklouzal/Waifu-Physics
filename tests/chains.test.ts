@@ -441,7 +441,7 @@ test("write-back draws each link's direction without its roll: twisted links do 
     const head = bone.getWorldPosition(new THREE.Vector3());
     const tip = j + 1 < n ? c.bones[j + 1]!.getWorldPosition(new THREE.Vector3()) : bone.localToWorld(tail.clone());
     const dir = tip.sub(head).normalize();
-    assert.ok(dir.distanceTo(axes[j]!) < 1e-4, `bone ${j} direction ${dir.toArray()} vs link ${axes[j]!.toArray()}`);
+    assert.ok(dir.distanceTo(axes[j]!) < 1e-4, `bone ${j} direction ${dir.toArray().join(",")} vs link ${axes[j]!.toArray().join(",")}`);
     // No roll: the local rotation is the rest rotation times a swing about an axis across the bone.
     const delta = (rig as unknown as { links: Array<{ restLocal: THREE.Quaternion; axis: THREE.Vector3 }> }).links[j]!;
     const d = delta.restLocal.clone().invert().multiply(bone.quaternion);

@@ -116,11 +116,6 @@ static int bodyOk( const rdWorld* w, int i )
 	return w != NULL && i >= 0 && i < w->bodyCount && w->bodyValid[i];
 }
 
-static int jointOk( const rdWorld* w, int j, int kind )
-{
-	return w != NULL && j >= 0 && j < w->jointCount && w->jointKind[j] == kind;
-}
-
 // subSteps 1..64; constraintHertz <= 0 keeps Box3D's default. Returns the handle, or 0 on invalid input or when
 // Box3D has no free world slot.
 EMSCRIPTEN_KEEPALIVE rdWorld* rd_world_create( float gx, float gy, float gz, int subSteps, float contactHertz, float maxLinearSpeed,

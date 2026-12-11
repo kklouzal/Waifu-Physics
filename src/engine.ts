@@ -31,6 +31,12 @@ const ERROR_TEXT: Record<number, string> = {
   [-6]: "invalid state"
 };
 
+/** @internal A native result: a negative code (a rejection) throws a PhysicsInputError for `operation`. */
+export function checkCode(operation: string, code: number): number {
+  if (code < 0) throw new PhysicsInputError(operation, code);
+  return code;
+}
+
 /** Body state layout used by read/setBodies: position (3), rotation x y z w (4), linear (3) and angular (3) velocity. */
 export const BODY_STATE_FLOATS = 13;
 /** Frame layout used by track/pins: position (3), rotation x y z w (4). */
@@ -165,7 +171,7 @@ export class PhysicsEngine {
     const base = this.scratch / 4 + offset;
     if (values instanceof Float32Array) heap.set(count === values.length ? values : values.subarray(0, count), base);
     else for (let i = 0; i < count; i++) heap[base + i] = values[i]!;
-    return this.scratch + offset * 4;
+    return this.pointer(offset);
   }
 
   /** @internal */
@@ -175,13 +181,12 @@ export class PhysicsEngine {
 
   /** @internal Copies count floats out of scratch at a float offset. */
   take(offset: number, out: Float32Array, count = out.length): void {
-    const base = this.scratch / 4 + offset;
-    out.set(this.module.HEAPF32.subarray(base, base + count));
+    this.readFloats(this.pointer(offset), out, count);
   }
 
   /**
    * @internal A region of `count` floats in WASM memory for a batch API larger than the scratch region
-   * (sphere-planes.ts); returns its byte pointer. Released by freeFloats or with the engine.
+   * (sphere-query.ts); returns its byte pointer. Released by freeFloats or with the engine.
    */
   allocFloats(count: number): number {
     if (this.disposed) throw new Error("waifu-physics: engine disposed");
@@ -307,14 +312,9 @@ export class PhysicsWorld {
     return !this.alive;
   }
 
-  /** @internal The engine and native handle, for batch APIs in their own modules (sphere-planes.ts). */
+  /** @internal The engine and native handle, for batch APIs in their own modules (chains.ts, sphere-query.ts). */
   native(): { engine: PhysicsEngine; handle: number } {
     return { engine: this.live(), handle: this.handle };
-  }
-
-  private check(operation: string, code: number): number {
-    if (code < 0) throw new PhysicsInputError(operation, code);
-    return code;
   }
 
   private live(): PhysicsEngine {
@@ -324,17 +324,17 @@ export class PhysicsWorld {
 
   addStaticBox(frame: ArrayLike<number>, half: ArrayLike<number>, friction = 0.6): number {
     const e = this.live();
-    return this.check("addStaticBox", e.call("rd_add_static_box", this.handle, e.put(0, frame, 7), e.put(8, half, 3), friction));
+    return checkCode("addStaticBox", e.call("rd_add_static_box", this.handle, e.put(0, frame, 7), e.put(8, half, 3), friction));
   }
 
   addCapsule(frame: ArrayLike<number>, o: CapsuleOptions): number {
     const e = this.live();
     const params = [o.c1[0]!, o.c1[1]!, o.c1[2]!, o.c2[0]!, o.c2[1]!, o.c2[2]!, o.radius, o.density, o.friction ?? 0.6, o.linearDamping ?? 0.05, o.angularDamping ?? 0.1, o.bullet ? 1 : 0];
-    return this.check("addCapsule", e.call("rd_add_capsule", this.handle, e.put(0, frame, 7), e.put(8, params), o.kinematic ? 1 : 0));
+    return checkCode("addCapsule", e.call("rd_add_capsule", this.handle, e.put(0, frame, 7), e.put(8, params), o.kinematic ? 1 : 0));
   }
 
   destroyBody(body: number): void {
-    this.check("destroyBody", this.live().call("rd_destroy_body", this.handle, body));
+    checkCode("destroyBody", this.live().call("rd_destroy_body", this.handle, body));
   }
 
   mass(body: number): number {
@@ -346,74 +346,74 @@ export class PhysicsWorld {
   /** frames: frame A then frame B (14 floats, body-local). */
   addSpherical(a: number, b: number, frames: ArrayLike<number>, cone: number, twistLo: number, twistHi: number, friction: number): number {
     const e = this.live();
-    return this.check("addSpherical", e.call("rd_add_spherical", this.handle, a, b, e.put(0, frames, 14), e.put(16, [cone, twistLo, twistHi, friction])));
+    return checkCode("addSpherical", e.call("rd_add_spherical", this.handle, a, b, e.put(0, frames, 14), e.put(16, [cone, twistLo, twistHi, friction])));
   }
 
   addRevolute(a: number, b: number, frames: ArrayLike<number>, lower: number, upper: number, friction: number): number {
     const e = this.live();
-    return this.check("addRevolute", e.call("rd_add_revolute", this.handle, a, b, e.put(0, frames, 14), e.put(16, [lower, upper, friction])));
+    return checkCode("addRevolute", e.call("rd_add_revolute", this.handle, a, b, e.put(0, frames, 14), e.put(16, [lower, upper, friction])));
   }
 
   disableCollision(a: number, b: number): number {
-    return this.check("disableCollision", this.live().call("rd_disable_collision", this.handle, a, b));
+    return checkCode("disableCollision", this.live().call("rd_disable_collision", this.handle, a, b));
   }
 
   /** Sets the drives of joints [first, first + count) from DRIVE_FLOATS per joint. */
   drive(first: number, count: number, drives: Float32Array): void {
     const e = this.live();
-    this.check("drive", e.call("rd_drive", this.handle, first, count, e.put(0, drives, count * DRIVE_FLOATS)));
+    checkCode("drive", e.call("rd_drive", this.handle, first, count, e.put(0, drives, count * DRIVE_FLOATS)));
   }
 
   setKinematic(first: number, count: number, kinematic: boolean): void {
-    this.check("setKinematic", this.live().call("rd_set_kinematic", this.handle, first, count, kinematic ? 1 : 0));
+    checkCode("setKinematic", this.live().call("rd_set_kinematic", this.handle, first, count, kinematic ? 1 : 0));
   }
 
   /** Teleports bodies [first, first + count) to BODY_STATE_FLOATS states (pose and velocities). */
   setBodies(first: number, count: number, states: Float32Array): void {
     const e = this.live();
-    this.check("setBodies", e.call("rd_set_bodies", this.handle, first, count, e.put(0, states, count * BODY_STATE_FLOATS)));
+    checkCode("setBodies", e.call("rd_set_bodies", this.handle, first, count, e.put(0, states, count * BODY_STATE_FLOATS)));
   }
 
   /** Moves kinematic bodies toward target frames (FRAME_FLOATS each) over timeStep, with matching velocities. */
   track(first: number, count: number, frames: Float32Array, timeStep: number): void {
     const e = this.live();
-    this.check("track", e.call("rd_track", this.handle, first, count, e.put(0, frames, count * FRAME_FLOATS), timeStep));
+    checkCode("track", e.call("rd_track", this.handle, first, count, e.put(0, frames, count * FRAME_FLOATS), timeStep));
   }
 
   /** Reads BODY_STATE_FLOATS per body for bodies [first, first + count) into out. */
   read(first: number, count: number, out: Float32Array): void {
     const e = this.live();
-    this.check("read", e.call("rd_read", this.handle, first, count, e.pointer(0)));
+    checkCode("read", e.call("rd_read", this.handle, first, count, e.pointer(0)));
     e.take(0, out, count * BODY_STATE_FLOATS);
   }
 
   /** Clamps body speeds (2 floats per body: linear m/s, angular rad/s; <= 0 none). Returns the number clamped. */
   clampSpeeds(first: number, count: number, limits: Float32Array): number {
     const e = this.live();
-    return this.check("clampSpeeds", e.call("rd_clamp_speeds", this.handle, first, count, e.put(0, limits, 2 * count)));
+    return checkCode("clampSpeeds", e.call("rd_clamp_speeds", this.handle, first, count, e.put(0, limits, 2 * count)));
   }
 
   step(timeStep: number): void {
-    this.check("step", this.live().call("rd_step", this.handle, timeStep));
+    checkCode("step", this.live().call("rd_step", this.handle, timeStep));
   }
 
   awakeBodyCount(): number {
-    return this.check("awakeBodyCount", this.live().call("rd_awake_body_count", this.handle));
+    return checkCode("awakeBodyCount", this.live().call("rd_awake_body_count", this.handle));
   }
 
   /** Attaches the grab ("hand of god") to a body-local point, its anchor at target. */
   grab(body: number, local: ArrayLike<number>, target: ArrayLike<number>, hertz: number, damping: number, maxForce: number, maxTorque: number): void {
     const e = this.live();
     const params = [local[0]!, local[1]!, local[2]!, target[0]!, target[1]!, target[2]!, hertz, damping, maxForce, maxTorque];
-    this.check("grab", e.call("rd_grab", this.handle, body, e.put(0, params)));
+    checkCode("grab", e.call("rd_grab", this.handle, body, e.put(0, params)));
   }
 
   grabMove(x: number, y: number, z: number, timeStep: number): void {
-    this.check("grabMove", this.live().call("rd_grab_move", this.handle, x, y, z, timeStep));
+    checkCode("grabMove", this.live().call("rd_grab_move", this.handle, x, y, z, timeStep));
   }
 
   grabTune(hertz: number, damping: number, maxForce: number): void {
-    this.check("grabTune", this.live().call("rd_grab_tune", this.handle, hertz, damping, maxForce));
+    checkCode("grabTune", this.live().call("rd_grab_tune", this.handle, hertz, damping, maxForce));
   }
 
   grabForce(): number {
@@ -427,24 +427,24 @@ export class PhysicsWorld {
   /** A support pin on a body: a kinematic anchor with capped linear/angular springs. Returns its slot. */
   pin(body: number, frame: ArrayLike<number>, linHertz: number, angHertz: number, damping: number, maxForce: number, maxTorque: number): number {
     const e = this.live();
-    return this.check("pin", e.call("rd_pin", this.handle, body, e.put(0, frame, 7), e.put(8, [linHertz, angHertz, damping, maxForce, maxTorque])));
+    return checkCode("pin", e.call("rd_pin", this.handle, body, e.put(0, frame, 7), e.put(8, [linHertz, angHertz, damping, maxForce, maxTorque])));
   }
 
   pinUpdate(pin: number, frame: ArrayLike<number>, timeStep: number, maxForce: number, maxTorque: number): void {
     const e = this.live();
-    this.check("pinUpdate", e.call("rd_pin_update", this.handle, pin, e.put(0, frame, 7), timeStep, maxForce, maxTorque));
+    checkCode("pinUpdate", e.call("rd_pin_update", this.handle, pin, e.put(0, frame, 7), timeStep, maxForce, maxTorque));
   }
 
   // --- Persistent scenes and rigid bodies (native section "Persistent scenes and rigid bodies") ---
 
   /** Moves allocation to the first run of n free body slots: the next n bodies get contiguous indices. Returns its first index. */
   reserveBodies(n: number): number {
-    return this.check("reserveBodies", this.live().call("rd_reserve_bodies", this.handle, n));
+    return checkCode("reserveBodies", this.live().call("rd_reserve_bodies", this.handle, n));
   }
 
   /** The same for joints. */
   reserveJoints(n: number): number {
-    return this.check("reserveJoints", this.live().call("rd_reserve_joints", this.handle, n));
+    return checkCode("reserveJoints", this.live().call("rd_reserve_joints", this.handle, n));
   }
 
   /** A body without shapes at a world frame (FRAME_FLOATS); add shapes with addShape. */
@@ -452,7 +452,7 @@ export class PhysicsWorld {
     const e = this.live();
     const params = [o.linearDamping ?? 0, o.angularDamping ?? 0, o.gravityScale ?? 1, o.sleepThreshold ?? 0, o.bullet ? 1 : 0, o.enableSleep === false ? 0 : 1];
     const type = o.type === "static" ? 0 : o.type === "kinematic" ? 1 : 2;
-    return this.check("addBody", e.call("rd_add_body", this.handle, e.put(0, frame, 7), e.put(8, params), type));
+    return checkCode("addBody", e.call("rd_add_body", this.handle, e.put(0, frame, 7), e.put(8, params), type));
   }
 
   /** Adds a shape (mass from its density on a dynamic body). */
@@ -488,40 +488,40 @@ export class PhysicsWorld {
     }
     const m = [material.density, material.friction ?? 0.6, material.restitution ?? 0, material.rollingResistance ?? 0];
     const material4 = 3 * HULL_MAX_POINTS + 8;
-    this.check("addShape", e.call("rd_add_shape", this.handle, body, kind, e.put(0, geom), count, e.put(material4, m), filter.category | 0, filter.mask | 0));
+    checkCode("addShape", e.call("rd_add_shape", this.handle, body, kind, e.put(0, geom), count, e.put(material4, m), filter.category | 0, filter.mask | 0));
   }
 
   /** Collision filter of every shape of bodies [first, first + count). */
   setFilter(first: number, count: number, filter: CollisionFilter): void {
-    this.check("setFilter", this.live().call("rd_set_filter", this.handle, first, count, filter.category | 0, filter.mask | 0));
+    checkCode("setFilter", this.live().call("rd_set_filter", this.handle, first, count, filter.category | 0, filter.mask | 0));
   }
 
   /** Whether bodies [first, first + count) may sleep. */
   setSleepEnabled(first: number, count: number, enabled: boolean): void {
-    this.check("setSleepEnabled", this.live().call("rd_set_sleep_enabled", this.handle, first, count, enabled ? 1 : 0));
+    checkCode("setSleepEnabled", this.live().call("rd_set_sleep_enabled", this.handle, first, count, enabled ? 1 : 0));
   }
 
   /** Wakes a body (and its island), or puts it to sleep. */
   setAwake(body: number, awake: boolean): void {
-    this.check("setAwake", this.live().call("rd_set_awake", this.handle, body, awake ? 1 : 0));
+    checkCode("setAwake", this.live().call("rd_set_awake", this.handle, body, awake ? 1 : 0));
   }
 
   /** Awake state per body of [first, first + count) into out (1 awake, 0 asleep or static, -1 free slot); returns the number awake. */
   awakeStates(first: number, count: number, out: Float32Array): number {
     const e = this.live();
-    const awake = this.check("awakeStates", e.call("rd_awake_states", this.handle, first, count, e.pointer(0)));
+    const awake = checkCode("awakeStates", e.call("rd_awake_states", this.handle, first, count, e.pointer(0)));
     e.take(0, out, count);
     return awake;
   }
 
   /** Sets a dynamic body's mass (kg), scaling its inertia with it (a prop's real mass whatever its hull's volume). */
   setMass(body: number, kg: number): void {
-    this.check("setMass", this.live().call("rd_set_mass", this.handle, body, kg));
+    checkCode("setMass", this.live().call("rd_set_mass", this.handle, body, kg));
   }
 
   /** Removes a support pin; its slot is reused. */
   unpin(pin: number): void {
-    this.check("unpin", this.live().call("rd_unpin", this.handle, pin));
+    checkCode("unpin", this.live().call("rd_unpin", this.handle, pin));
   }
 
   /** Closest hit of a ray (origin, translation) against ragdoll bodies, or null. */
@@ -531,7 +531,7 @@ export class PhysicsWorld {
     e.put(3, translation, 3);
     const body = e.call("rd_raycast", this.handle, e.pointer(0), e.pointer(8));
     if (body === -1) return null;
-    this.check("raycast", body);
+    checkCode("raycast", body);
     e.take(8, this.hit, 7);
     const h = this.hit;
     return { body, point: [h[0]!, h[1]!, h[2]!], normal: [h[3]!, h[4]!, h[5]!], fraction: h[6]! };

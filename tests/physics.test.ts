@@ -357,7 +357,7 @@ test("hip range: a thigh within its range has no excess; past flexion, extension
   const w = e.createWorld();
   const frames = restFrames(spec);
   const rd = new Ragdoll(w, spec, { scale: 1, massKg: 55, frames, kinematic: true });
-  const thigh = spec.index.get("upperLegL" as never)!;
+  const thigh = spec.index.get("upperLegL")!;
   const k = spec.joints.findIndex((j) => j.child === thigh);
   const fwd = spec.axes.forward.clone();
   const out = spec.axes.left.clone().multiplyScalar(spec.bodies[thigh]!.side);

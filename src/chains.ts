@@ -9,7 +9,7 @@
  * Lifetime: dispose the set before its world (destroying the world destroys the bodies, after which
  * the set must not be used). Indices are dense in creation order and never reused.
  */
-import { BODY_STATE_FLOATS, FRAME_FLOATS, PhysicsInputError, type PhysicsEngine, type PhysicsWorld } from "./engine.js";
+import { BODY_STATE_FLOATS, checkCode, FRAME_FLOATS, PhysicsInputError, type PhysicsEngine, type PhysicsWorld } from "./engine.js";
 
 /** Floats per body in the set's I/O buffer (a full body state). */
 export const CHAIN_IO_FLOATS = 13;
@@ -114,11 +114,6 @@ export class ChainSet {
     return !this.alive || this.world.disposed;
   }
 
-  private check(operation: string, code: number): number {
-    if (code < 0) throw new PhysicsInputError(operation, code);
-    return code;
-  }
-
   private live(): PhysicsEngine {
     if (this.disposed) throw new Error("waifu-physics: chain set disposed");
     return this.engine;
@@ -152,7 +147,7 @@ export class ChainSet {
     }
     io[14] = friction;
     this.push(0, 2);
-    const index = this.check("chains addDriver", e.call("rd_chains_add_driver", this.handle, filter.category >>> 0, filter.mask >>> 0));
+    const index = checkCode("chains addDriver", e.call("rd_chains_add_driver", this.handle, filter.category >>> 0, filter.mask >>> 0));
     this.bodies = index + 1;
     return index;
   }
@@ -186,7 +181,7 @@ export class ChainSet {
     io[43] = s.inertiaScale ?? 1;
     io[44] = s.axialInertia ?? 0;
     this.push(0, 4);
-    const index = this.check("chains addLink", e.call("rd_chains_add_link", this.handle, s.parent, s.category >>> 0, s.mask >>> 0));
+    const index = checkCode("chains addLink", e.call("rd_chains_add_link", this.handle, s.parent, s.category >>> 0, s.mask >>> 0));
     this.bodies = index + 1;
     return index;
   }
@@ -204,22 +199,22 @@ export class ChainSet {
     io[9] = p.hertz;
     io[10] = p.dampingRatio;
     this.push(0, 1);
-    return this.check("chains addPair", e.call("rd_chains_add_pair", this.handle, p.a, p.b));
+    return checkCode("chains addPair", e.call("rd_chains_add_pair", this.handle, p.a, p.b));
   }
 
   /** Disables collision between link `link` and body `other` of this set, e.g. a collider driver (uses a pair slot). */
   ignoreOwn(link: number, other: number): number {
-    return this.check("chains ignoreOwn", this.live().call("rd_chains_ignore_own", this.handle, link, other));
+    return checkCode("chains ignoreOwn", this.live().call("rd_chains_ignore_own", this.handle, link, other));
   }
 
   /** Marks collider driver `other` as resting against link `link` at build: `project` leaves that pair to the contact. */
   softOwn(link: number, other: number): void {
-    this.check("chains softOwn", this.live().call("rd_chains_soft_own", this.handle, link, other));
+    checkCode("chains softOwn", this.live().call("rd_chains_soft_own", this.handle, link, other));
   }
 
   /** Disables collision between link `link` and body `body` of the world's own table (uses a pair slot). */
   ignore(link: number, body: number): number {
-    return this.check("chains ignore", this.live().call("rd_chains_ignore", this.handle, link, body));
+    return checkCode("chains ignore", this.live().call("rd_chains_ignore", this.handle, link, body));
   }
 
   /**
@@ -231,7 +226,7 @@ export class ChainSet {
     const io = this.stage.subarray(first * CHAIN_IO_FLOATS);
     for (let i = 0; i < count; i++) for (let k = 0; k < DRIVE_TUNE_FLOATS; k++) io[i * CHAIN_IO_FLOATS + k] = drives[DRIVE_TUNE_FLOATS * i + k]!;
     this.push(first, count);
-    this.check("chains tune", e.call("rd_chains_tune", this.handle, first, count));
+    checkCode("chains tune", e.call("rd_chains_tune", this.handle, first, count));
   }
 
   /** Moves drivers [first, first + count) toward `frames` (FRAME_FLOATS each) over timeStep; applies link forces. */
@@ -244,7 +239,7 @@ export class ChainSet {
       for (let k = 0; k < FRAME_FLOATS; k++) io[o + k] = frames[f + k]!;
     }
     this.push(first, count);
-    this.check("chains track", e.call("rd_chains_track", this.handle, first, count, timeStep));
+    checkCode("chains track", e.call("rd_chains_track", this.handle, first, count, timeStep));
   }
 
   /** Teleports bodies [first, first + count) to `states` (BODY_STATE_FLOATS each) and wakes them. */
@@ -252,13 +247,13 @@ export class ChainSet {
     const e = this.live();
     this.stage.set(states.subarray(0, count * BODY_STATE_FLOATS), first * CHAIN_IO_FLOATS);
     this.push(first, count);
-    this.check("chains set", e.call("rd_chains_set", this.handle, first, count));
+    checkCode("chains set", e.call("rd_chains_set", this.handle, first, count));
   }
 
   /** World states (BODY_STATE_FLOATS each) of bodies [first, first + count). */
   read(first: number, count: number, out: Float32Array): void {
     const e = this.live();
-    this.check("chains read", e.call("rd_chains_read", this.handle, first, count));
+    checkCode("chains read", e.call("rd_chains_read", this.handle, first, count));
     out.set(this.pull(first, count));
   }
 
@@ -268,7 +263,7 @@ export class ChainSet {
    */
   readLocal(first: number, count: number, out: Float32Array): number {
     const e = this.live();
-    const awake = this.check("chains readLocal", e.call("rd_chains_read_local", this.handle, first, count));
+    const awake = checkCode("chains readLocal", e.call("rd_chains_read_local", this.handle, first, count));
     const io = this.pull(first, count);
     for (let i = 0; i < count; i++) {
       const o = i * CHAIN_IO_FLOATS;
@@ -288,13 +283,13 @@ export class ChainSet {
    * number of links turned.
    */
   project(first: number, count: number): number {
-    return this.check("chains project", this.live().call("rd_chains_project", this.handle, first, count));
+    return checkCode("chains project", this.live().call("rd_chains_project", this.handle, first, count));
   }
 
   /** Body masses (kg; 0 for drivers). */
   masses(first: number, count: number): Float32Array {
     const e = this.live();
-    this.check("chains masses", e.call("rd_chains_masses", this.handle, first, count));
+    checkCode("chains masses", e.call("rd_chains_masses", this.handle, first, count));
     const io = this.pull(first, count);
     return Float32Array.from({ length: count }, (_, i) => io[i * CHAIN_IO_FLOATS]!);
   }
@@ -322,8 +317,7 @@ export interface WorldProfile {
 
 export function worldProfile(world: PhysicsWorld): WorldProfile {
   const { engine, handle } = world.native();
-  const code = engine.call("rd_world_profile", handle, engine.pointer(0));
-  if (code < 0) throw new PhysicsInputError("worldProfile", code);
+  checkCode("worldProfile", engine.call("rd_world_profile", handle, engine.pointer(0)));
   const out = new Float32Array(9);
   engine.take(0, out, 9);
   return { step: out[0]!, pairs: out[1]!, collide: out[2]!, solve: out[3]!, prepare: out[4]!, integrateVelocities: out[5]!, warmStart: out[6]!, solveImpulses: out[7]!, relaxImpulses: out[8]! };
