@@ -1494,6 +1494,8 @@ typedef struct rdChains
 	b3ShapeId* shapes;
 	int* slot;
 	uint64_t* ignoreSlots;
+	// (links) collider slots it met at build already overlapping (rest contact): left to the soft contact.
+	uint64_t* softSlots;
 	int slotCount;
 } rdChains;
 
@@ -1651,8 +1653,9 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 	c->shapes = calloc( (size_t)capacity, sizeof( b3ShapeId ) );
 	c->slot = calloc( (size_t)capacity, sizeof( int ) );
 	c->ignoreSlots = calloc( (size_t)capacity, sizeof( uint64_t ) );
+	c->softSlots = calloc( (size_t)capacity, sizeof( uint64_t ) );
 	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io || !c->anchor || !c->refs || !c->shapes ||
-		 !c->slot || !c->ignoreSlots )
+		 !c->slot || !c->ignoreSlots || !c->softSlots )
 	{
 		free( c->bodies );
 		free( c->isLink );
@@ -1666,6 +1669,7 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 		free( c->shapes );
 		free( c->slot );
 		free( c->ignoreSlots );
+		free( c->softSlots );
 		free( c );
 		return NULL;
 	}
@@ -1700,6 +1704,7 @@ EMSCRIPTEN_KEEPALIVE void rd_chains_destroy( rdChains* c, int destroyBodies )
 	free( c->shapes );
 	free( c->slot );
 	free( c->ignoreSlots );
+	free( c->softSlots );
 	free( c );
 }
 
@@ -1807,6 +1812,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 	c->shapes[i] = chainShape( id, io + 7, radius, density, friction, category, mask, &c->refs[i] );
 	c->slot[i] = -1;
 	c->ignoreSlots[i] = 0;
+	c->softSlots[i] = 0;
 	b3Vec3 axis = b3Sub( ( b3Vec3 ){ io[10], io[11], io[12] }, ( b3Vec3 ){ io[7], io[8], io[9] } );
 	float axisLength = b3Length( axis );
 	if ( massScale > 1.0f || inertiaScale > 1.0f || ( axialFloor > 0.0f && axisLength > 1.0e-6f ) )
@@ -1935,6 +1941,19 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_ignore_own( rdChains* c, int link, int other 
 	return c->pairCount++;
 }
 
+// Marks collider `other` of this set as resting against link `link` at build (it overlapped it then): rd_chains_project
+// leaves that pair to the soft contact (projecting a resting overlap pushed a skirt panel off a thigh into the hips).
+EMSCRIPTEN_KEEPALIVE int rd_chains_soft_own( rdChains* c, int link, int other )
+{
+	if ( c == NULL )
+		return RD_ERR_STATE;
+	if ( link < 0 || link >= c->count || !c->isLink[link] || other < 0 || other >= c->count || other == link )
+		return RD_ERR_INDEX;
+	if ( c->slot[other] >= 0 )
+		c->softSlots[link] |= (uint64_t)1 << c->slot[other];
+	return 0;
+}
+
 // Closest points of segments [p1, q1] and [p2, q2] (Ericson 5.1.9): *c1 on the first, *c2 on the second.
 static void chainClosestPoints( b3Vec3 p1, b3Vec3 q1, b3Vec3 p2, b3Vec3 q2, b3Vec3* c1, b3Vec3* c2 )
 {
@@ -1972,6 +1991,26 @@ static void chainClosestPoints( b3Vec3 p1, b3Vec3 q1, b3Vec3 p2, b3Vec3 q2, b3Ve
 	*c2 = b3MulAdd( p2, t, d2 );
 }
 
+// Deepest overlap (m) of segment [a, b] with radius r and the colliders of set c in slots `slots` (a link's ignored ones).
+static float chainIgnoredOverlap( const rdChains* c, uint64_t slots, b3Vec3 a, b3Vec3 b, float r )
+{
+	float deepest = 0.0f;
+	for ( int d = 0; slots != 0 && d < c->count; ++d )
+	{
+		int slot = c->slot[d];
+		if ( slot < 0 || ( ( slots >> slot ) & 1u ) == 0 )
+			continue;
+		b3Vec3 ca, cb;
+		float cr;
+		if ( !chainRoundShape( c->shapes[d], &ca, &cb, &cr ) )
+			continue;
+		b3Vec3 p1, p2;
+		chainClosestPoints( a, b, ca, cb, &p1, &p2 );
+		deepest = b3MaxFloat( deepest, r + cr - b3Length( b3Sub( p1, p2 ) ) );
+	}
+	return deepest;
+}
+
 // Overlap a link may keep with a collider of its set after rd_chains_project (m).
 #define RD_CHAIN_PROJECT_SLOP 0.0005f
 // Largest turn (rad) one projection applies to a link.
@@ -1997,7 +2036,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_project( rdChains* c, int first, int count )
 		for ( int d = 0; d < c->count; ++d )
 		{
 			int slot = c->slot[d];
-			if ( slot < 0 || ( c->ignoreSlots[i] >> slot ) & 1u )
+			if ( slot < 0 || ( ( c->ignoreSlots[i] | c->softSlots[i] ) >> slot ) & 1u )
 				continue;
 			b3Filter df = b3Shape_GetFilter( c->shapes[d] );
 			if ( ( lf.categoryBits & df.maskBits ) == 0 || ( df.categoryBits & lf.maskBits ) == 0 )
@@ -2029,6 +2068,15 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_project( rdChains* c, int first, int count )
 			float reach = axisLength;
 			float angle = b3MinFloat( ( pen - 0.5f * RD_CHAIN_PROJECT_SLOP ) / reach, RD_CHAIN_PROJECT_MAX_TURN );
 			b3Quat turn = b3MakeQuatFromAxisAngle( b3MulSV( 1.0f / axisLength, axis ), angle );
+			// Not into the body it rests on: a turn that sinks the link deeper into a collider it skips (its own carrier,
+			// e.g. a skirt panel pressed by the thigh toward the hips) is left to the soft contact.
+			if ( c->ignoreSlots[i] != 0 )
+			{
+				b3Vec3 ta = b3Add( anchor, b3RotateVector( turn, b3Sub( la, anchor ) ) );
+				b3Vec3 tb = b3Add( anchor, b3RotateVector( turn, b3Sub( lb, anchor ) ) );
+				if ( chainIgnoredOverlap( c, c->ignoreSlots[i], ta, tb, lr ) > chainIgnoredOverlap( c, c->ignoreSlots[i], la, lb, lr ) + RD_CHAIN_PROJECT_SLOP )
+					continue;
+			}
 			b3BodyId id = c->bodies[i];
 			// Velocity of the contact point into the collider (relative to it) is removed by a turn about the anchor.
 			b3Vec3 vRel = b3Sub( b3Body_GetWorldPointVelocity( id, pl ), b3Body_GetWorldPointVelocity( c->bodies[d], pl ) );

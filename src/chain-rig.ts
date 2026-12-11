@@ -580,6 +580,20 @@ export class ChainRig {
         if (!(collider >= 0 && collider < this.colliderCount)) throw new Error(`chain rig: ${bone.name} ignores collider ${collider} of ${this.colliderCount}`);
         this.set.ignoreOwn(body, this.firstCollider + collider);
       }
+      // Colliders it meets that it already rests against as built (a skirt panel over a thigh): part of its styled shape,
+      // left to the soft contact by ChainSet.project.
+      bone.matrixWorld.decompose(v3, q2, s1);
+      const la = v1.copy(c1).applyQuaternion(q2).add(v3).clone();
+      const lb = v2.copy(c2).applyQuaternion(q2).add(v3).clone();
+      for (let k = 0; k < this.colliderCount; k++) {
+        const d = this.drivers[this.firstCollider + k]!;
+        if (!d.c1 || !d.c2 || (d.category & p.mask) === 0 || p.ignoreColliders?.includes(k)) continue;
+        const sc = worldScale(d.bone);
+        d.bone.matrixWorld.decompose(v3, q3, s1);
+        const ca = d.c1.clone().multiplyScalar(sc).applyQuaternion(q3).add(v3);
+        const cb = d.c2.clone().multiplyScalar(sc).applyQuaternion(q3).add(v3);
+        if (segmentDistance(la, lb, ca, cb) < radius + d.radius) this.set.softOwn(body, this.firstCollider + k);
+      }
       parentBody = body;
     }
   }

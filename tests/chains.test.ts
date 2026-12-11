@@ -229,8 +229,13 @@ test("contacts: a collider over a link's joint anchor is passed (it cannot be re
 test("contacts: a stiff chain pressed into a collider (a skirt held in its shape as the thigh rises) rests outside it", async () => {
   const e = await engine();
   // Stiff (sag 0.02 rad): the springs hold the chain where the collider is; soft contacts alone leave it inside.
-  const pressed = hangingWithCollider(e, new THREE.Vector3(0.035, -0.13, 0), 0.01, { sag: 0.02, zeta: 0.5 });
-  for (let i = 0; i < 180; i++) step(pressed.rig, pressed.w, pressed.c.root);
+  // The collider starts clear of the chain and moves into it (a thigh rising as she sits); one it already rests against
+  // at build is part of the chain's styled shape and stays a soft contact.
+  const pressed = hangingWithCollider(e, new THREE.Vector3(0.12, -0.13, 0), 0.01, { sag: 0.02, zeta: 0.5 });
+  for (let i = 0; i < 180; i++) {
+    pressed.holder.position.x = Math.max(0.035, 0.12 - i * 0.002);
+    step(pressed.rig, pressed.w, pressed.c.root);
+  }
   const m = pressed.rig.metrics();
   assert.ok(m.penetrationAnyMax < 0.0015, `pressed: ${m.penetrationAnyMax} m inside`);
   assert.ok(m.stretchMax < 0.002, `pressed: stretch ${m.stretchMax} m`);

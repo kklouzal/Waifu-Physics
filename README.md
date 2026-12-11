@@ -126,8 +126,9 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
 - Resting contacts: Box3D contacts are soft (the world's contact hertz) and the joint springs are stiff, so a spring
   pressing a link onto a collider of its set settled millimetres to centimetres inside it. After each step
   (`ChainSet.project`, called by `postStep`) a link overlapping a collider it meets is turned about its joint anchor
-  out of it, with the links hanging from it, and its velocity into it is removed (`projected` counts turns); a link
-  anchored inside the collider is left to the contact rules.
+  out of it, with the links hanging from it, and its velocity into it is removed (`projected` counts turns). Left to
+  the contact rules: a link anchored inside the collider, a collider it already rested against as built (part of its
+  styled shape, `ChainSet.softOwn`), and a turn that would sink it deeper into a collider it skips (its own carrier).
 - Failed joints: under accelerations beyond what the solver resolves at the world's substeps (a fling at about 20 g on
   millimetre links) a chain of short stiff links can run away into a spin that never settles. A chain with a link
   `CHAIN_BREAK_DISTANCE` (5 cm) off its joint anchor (or a non-finite state) is placed back in the shape its bones are
