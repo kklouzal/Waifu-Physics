@@ -342,6 +342,51 @@ test("write-back draws each link's direction without its roll: twisted links do 
   w.dispose();
 });
 
+test("a short stiff strand flung beyond what the solver resolves is placed back on its bones, not left spinning", async () => {
+  const e = await engine();
+  const lengths = [12.8, 12.2, 11.5, 11.2, 13.6, 11.6, 11.6].map((x) => x / 1000);
+  for (const amp of [0.5, 1.5]) {
+    const w = world(e, 16);
+    const head = new THREE.Object3D();
+    head.position.set(0, 1.5, 0);
+    const anchor = new THREE.Object3D();
+    anchor.position.set(0, 0.16, 0);
+    head.add(anchor);
+    const bones: THREE.Bone[] = [];
+    let p: THREE.Object3D = anchor;
+    lengths.forEach((_, j) => {
+      const b = new THREE.Bone();
+      if (j > 0) b.position.set(0, lengths[j - 1]!, 0.002);
+      p.add(b);
+      bones.push(b);
+      p = b;
+    });
+    head.updateMatrixWorld(true);
+    const link = params({ radius: 0.005, density: 120, frequency: 3, sag: 0.55, zeta: 0.02, drag: 7, gravityScale: 0, cone: 1.9, twist: 0.26, mask: 0 });
+    const rig = new ChainRig(w, [{ parent: anchor, bones, restLocal: bones.map((b) => b.quaternion.clone()), tail: new THREE.Vector3(0, 0.0116, 0.002), links: bones.map(() => link) }], [], [], { maxHertz: 120, feel: { stiffness: 1, damping: 1, gravity: 1 } });
+    let after = 0;
+    for (let k = 1; k <= 420; k++) {
+      // A fling: the head swung at 3 Hz (amp 1.5: up to 28 rad/s and 8 m/s, about 20 g at the strand), then held.
+      const t = k * DT;
+      const a = t < 4 ? amp : 0;
+      head.position.set(0.3 * a * Math.sin(2 * Math.PI * 3 * t), 1.5 + 0.2 * a * Math.sin(2 * Math.PI * 3.9 * t), 0);
+      head.rotation.set(a * Math.sin(2 * Math.PI * 3 * t), 0.5 * a * Math.sin(2 * Math.PI * 2.1 * t), 0);
+      head.updateMatrixWorld(true);
+      rig.sample(k === 1 ? 0 : DT);
+      rig.preStep(DT, 0);
+      w.step(DT);
+      rig.postStep();
+      rig.write(1);
+      if (t > 5) after = Math.max(after, rig.metrics().relSpeedMax);
+    }
+    if (amp < 1) assert.equal(rig.recoveries, 0, "loads the solver resolves are left alone");
+    else assert.ok(rig.recoveries > 0, "the runaway was caught");
+    assert.ok(after < 5, `amp ${amp}: settled after the fling (relative speed ${after} rad/s; a runaway spins at 1000+)`);
+    rig.dispose();
+    w.dispose();
+  }
+});
+
 test("a chain linked through static basis nodes (not bones) moves like the same chain of direct children", async () => {
   const e = await engine();
   const tips: THREE.Vector3[][] = [];

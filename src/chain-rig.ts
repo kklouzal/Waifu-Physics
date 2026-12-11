@@ -42,6 +42,13 @@ export const CHAIN_MASS_RATIO = 4;
  * cards and skirt panels have width (a card a quarter as wide as long: 6%; a square panel: 100%).
  */
 export const CHAIN_AXIAL_INERTIA = 0.25;
+/**
+ * A joint whose link has come this far (m) off its anchor has failed: under accelerations beyond what the solver resolves
+ * at the world's substeps (a fling at 20 g, millimetre links) a chain of short stiff links can run away into a spin
+ * that never settles (joints 0.1-0.4 m apart, 1000+ rad/s). Such a chain is placed back on its bones as drawn, moving
+ * rigidly with its anchor (ChainRig.recoveries counts it). Loads the solver does resolve stretch a joint 30 mm at most.
+ */
+export const CHAIN_BREAK_DISTANCE = 0.05;
 /** Drivers continue their last sampled motion at most this long (s) before or after the samples (a long frame). */
 export const CHAIN_MAX_EXTRAPOLATION = 0.1;
 
@@ -291,6 +298,10 @@ export class ChainRig {
   awake = 0;
   /** Placements (build and teleports). */
   resets = 0;
+  /** Chains placed back on their bones after a joint failed (CHAIN_BREAK_DISTANCE). */
+  recoveries = 0;
+  private readonly linkRead: Float32Array;
+  private readonly driverRead: Float32Array;
 
   constructor(
     readonly world: PhysicsWorld,
@@ -347,6 +358,8 @@ export class ChainRig {
     this.physRel = new Float64Array(n * 4);
     this.drawnRel = new Float64Array(n * 4);
     this.states = new Float32Array(Math.max(n, this.drivers.length) * BODY_STATE_FLOATS);
+    this.linkRead = new Float32Array(n * BODY_STATE_FLOATS);
+    this.driverRead = new Float32Array(this.drivers.length * BODY_STATE_FLOATS);
     // Before the first step, the shown pose (the bones as they were at build).
     this.links.forEach((l, i) => this.setShown(l, i));
     this.resets = 1;
@@ -689,10 +702,63 @@ export class ChainRig {
     this.set.track(0, this.drivers.length, o, dt);
   }
 
-  /** After a world step: the links' local rotations (one call). */
+  /** After a world step: the links' local rotations (one call); chains with a failed joint are placed back on their bones. */
   postStep(): void {
     this.prevLocal.set(this.curLocal);
     this.awake = this.links.length ? this.set.readLocal(this.firstLink, this.links.length, this.curLocal) : 0;
+    this.recoverBroken();
+  }
+
+  /** Places back every chain with a link CHAIN_BREAK_DISTANCE or more off its joint anchor (or a non-finite state). */
+  private recoverBroken(): void {
+    const n = this.links.length;
+    if (!n) return;
+    const L = this.linkRead;
+    const D = this.driverRead;
+    this.set.read(this.firstLink, n, L);
+    this.set.read(0, this.drivers.length, D);
+    let start = 0;
+    let broken = false;
+    for (let i = 0; i <= n; i++) {
+      if (i === n || (i > start && this.links[i]!.parentLink < 0)) {
+        if (broken) this.placeChain(start, i);
+        start = i;
+        broken = false;
+        if (i === n) break;
+      }
+      if (broken) continue;
+      const l = this.links[i]!;
+      const ps = l.parentLink >= 0 ? L.subarray(l.parentLink * BODY_STATE_FLOATS) : D.subarray(l.parent * BODY_STATE_FLOATS);
+      const ls = L.subarray(i * BODY_STATE_FLOATS);
+      q1.set(ps[3]!, ps[4]!, ps[5]!, ps[6]!);
+      v1.copy(l.anchor).applyQuaternion(q1);
+      const gap = Math.hypot(ps[0]! + v1.x - ls[0]!, ps[1]! + v1.y - ls[1]!, ps[2]! + v1.z - ls[2]!);
+      if (!(gap < CHAIN_BREAK_DISTANCE)) broken = true;
+    }
+  }
+
+  /** Links [first, end) (one chain) at their bones as drawn, moving rigidly with the chain's anchor; shown as drawn. */
+  private placeChain(first: number, end: number): void {
+    const D = this.driverRead.subarray(this.links[first]!.parent * BODY_STATE_FLOATS);
+    const s = this.states;
+    for (let i = first; i < end; i++) {
+      const l = this.links[i]!;
+      const o = (i - first) * BODY_STATE_FLOATS;
+      l.bone.updateWorldMatrix(true, false);
+      writeFrame(l.bone, s, o);
+      // v = v_anchor + w_anchor x (p - p_anchor), w = w_anchor
+      const rx = s[o]! - D[0]!, ry = s[o + 1]! - D[1]!, rz = s[o + 2]! - D[2]!;
+      const wx = D[10]!, wy = D[11]!, wz = D[12]!;
+      s[o + 7] = D[7]! + wy * rz - wz * ry;
+      s[o + 8] = D[8]! + wz * rx - wx * rz;
+      s[o + 9] = D[9]! + wx * ry - wy * rx;
+      s[o + 10] = wx;
+      s[o + 11] = wy;
+      s[o + 12] = wz;
+      this.setShown(l, i);
+    }
+    this.set.set(this.firstLink + first, end - first, s);
+    this.recoveries++;
   }
 
   /**

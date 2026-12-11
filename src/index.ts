@@ -65,6 +65,8 @@ export {
   CHAIN_GRAVITY,
   CHAIN_AXIAL_INERTIA,
   CHAIN_MASS_RATIO,
+  CHAIN_BREAK_DISTANCE,
+  CHAIN_MAX_EXTRAPOLATION,
   ChainRig,
   type ChainColliderDef,
   type ChainDef,
