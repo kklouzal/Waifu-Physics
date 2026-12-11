@@ -1489,6 +1489,12 @@ typedef struct rdChains
 	// Per body: the joint anchor in the parent body (links), and the link shape's user data.
 	float* anchor;
 	rdChainRef* refs;
+	// Per body: its capsule shape (null for bare anchors), its collider slot (drivers with a shape, < 64; else -1), and
+	// (links) the collider slots it ignores (rd_chains_ignore_own), for rd_chains_project.
+	b3ShapeId* shapes;
+	int* slot;
+	uint64_t* ignoreSlots;
+	int slotCount;
 } rdChains;
 
 static bool chainRoundShape( b3ShapeId shape, b3Vec3* a, b3Vec3* b, float* radius );
@@ -1642,7 +1648,11 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 	c->io = calloc( (size_t)( capacity > RD_CHAIN_IO_MIN_SLOTS ? capacity : RD_CHAIN_IO_MIN_SLOTS ) * RD_CHAIN_IO_FLOATS, sizeof( float ) );
 	c->anchor = calloc( (size_t)capacity * 3, sizeof( float ) );
 	c->refs = calloc( (size_t)capacity, sizeof( rdChainRef ) );
-	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io || !c->anchor || !c->refs )
+	c->shapes = calloc( (size_t)capacity, sizeof( b3ShapeId ) );
+	c->slot = calloc( (size_t)capacity, sizeof( int ) );
+	c->ignoreSlots = calloc( (size_t)capacity, sizeof( uint64_t ) );
+	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io || !c->anchor || !c->refs || !c->shapes ||
+		 !c->slot || !c->ignoreSlots )
 	{
 		free( c->bodies );
 		free( c->isLink );
@@ -1653,6 +1663,9 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 		free( c->io );
 		free( c->anchor );
 		free( c->refs );
+		free( c->shapes );
+		free( c->slot );
+		free( c->ignoreSlots );
 		free( c );
 		return NULL;
 	}
@@ -1684,11 +1697,14 @@ EMSCRIPTEN_KEEPALIVE void rd_chains_destroy( rdChains* c, int destroyBodies )
 	free( c->io );
 	free( c->anchor );
 	free( c->refs );
+	free( c->shapes );
+	free( c->slot );
+	free( c->ignoreSlots );
 	free( c );
 }
 
 // A capsule shape on body id; `ref` (links) marks it as a chain link for the anchored-contact rule.
-static void chainShape( b3BodyId id, const float* cap, float radius, float density, float friction, uint32_t category, uint32_t mask, rdChainRef* ref )
+static b3ShapeId chainShape( b3BodyId id, const float* cap, float radius, float density, float friction, uint32_t category, uint32_t mask, rdChainRef* ref )
 {
 	b3ShapeDef sd = b3DefaultShapeDef();
 	sd.density = density;
@@ -1698,7 +1714,7 @@ static void chainShape( b3BodyId id, const float* cap, float radius, float densi
 	sd.userData = ref;
 	sd.enablePreSolveEvents = ref != NULL;
 	b3Capsule capsule = { { cap[0], cap[1], cap[2] }, { cap[3], cap[4], cap[5] }, radius };
-	b3CreateCapsuleShape( id, &sd, &capsule );
+	return b3CreateCapsuleShape( id, &sd, &capsule );
 }
 
 // Adds a kinematic driver at io[0..7) (world frame). params (io[7..15)): c1 xyz, c2 xyz, radius, friction;
@@ -1725,9 +1741,15 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_driver( rdChains* c, uint32_t category, u
 	bd.rotation = t.q;
 	bd.enableSleep = false;
 	b3BodyId id = b3CreateBody( c->world->id, &bd );
-	if ( radius > 0.0f )
-		chainShape( id, io + 7, radius, 1.0f, friction, category, mask, NULL );
 	int i = c->count++;
+	c->shapes[i] = b3_nullShapeId;
+	c->slot[i] = -1;
+	if ( radius > 0.0f )
+	{
+		c->shapes[i] = chainShape( id, io + 7, radius, 1.0f, friction, category, mask, NULL );
+		if ( c->slotCount < 64 )
+			c->slot[i] = c->slotCount++;
+	}
 	c->bodies[i] = id;
 	c->isLink[i] = 0;
 	c->parent[i] = -1;
@@ -1782,7 +1804,9 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 	b3BodyId id = b3CreateBody( c->world->id, &bd );
 	int i = c->count;
 	c->refs[i] = ( rdChainRef ){ c, i };
-	chainShape( id, io + 7, radius, density, friction, category, mask, &c->refs[i] );
+	c->shapes[i] = chainShape( id, io + 7, radius, density, friction, category, mask, &c->refs[i] );
+	c->slot[i] = -1;
+	c->ignoreSlots[i] = 0;
 	b3Vec3 axis = b3Sub( ( b3Vec3 ){ io[10], io[11], io[12] }, ( b3Vec3 ){ io[7], io[8], io[9] } );
 	float axisLength = b3Length( axis );
 	if ( massScale > 1.0f || inertiaScale > 1.0f || ( axialFloor > 0.0f && axisLength > 1.0e-6f ) )
@@ -1906,7 +1930,132 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_ignore_own( rdChains* c, int link, int other 
 	fd.base.bodyIdA = c->bodies[link];
 	fd.base.bodyIdB = c->bodies[other];
 	c->pairs[c->pairCount] = b3CreateFilterJoint( c->world->id, &fd );
+	if ( c->slot[other] >= 0 )
+		c->ignoreSlots[link] |= (uint64_t)1 << c->slot[other];
 	return c->pairCount++;
+}
+
+// Closest points of segments [p1, q1] and [p2, q2] (Ericson 5.1.9): *c1 on the first, *c2 on the second.
+static void chainClosestPoints( b3Vec3 p1, b3Vec3 q1, b3Vec3 p2, b3Vec3 q2, b3Vec3* c1, b3Vec3* c2 )
+{
+	b3Vec3 d1 = b3Sub( q1, p1 ), d2 = b3Sub( q2, p2 ), r = b3Sub( p1, p2 );
+	float a = b3Dot( d1, d1 ), e = b3Dot( d2, d2 ), f = b3Dot( d2, r );
+	float s = 0.0f, t = 0.0f;
+	if ( a <= 1.0e-12f && e <= 1.0e-12f )
+	{
+	}
+	else if ( a <= 1.0e-12f )
+		t = b3ClampFloat( f / e, 0.0f, 1.0f );
+	else
+	{
+		float cc = b3Dot( d1, r );
+		if ( e <= 1.0e-12f )
+			s = b3ClampFloat( -cc / a, 0.0f, 1.0f );
+		else
+		{
+			float b = b3Dot( d1, d2 ), denom = a * e - b * b;
+			s = denom > 1.0e-12f ? b3ClampFloat( ( b * f - cc * e ) / denom, 0.0f, 1.0f ) : 0.0f;
+			t = ( b * s + f ) / e;
+			if ( t < 0.0f )
+			{
+				t = 0.0f;
+				s = b3ClampFloat( -cc / a, 0.0f, 1.0f );
+			}
+			else if ( t > 1.0f )
+			{
+				t = 1.0f;
+				s = b3ClampFloat( ( b - cc ) / a, 0.0f, 1.0f );
+			}
+		}
+	}
+	*c1 = b3MulAdd( p1, s, d1 );
+	*c2 = b3MulAdd( p2, t, d2 );
+}
+
+// Overlap a link may keep with a collider of its set after rd_chains_project (m).
+#define RD_CHAIN_PROJECT_SLOP 0.0005f
+// Largest turn (rad) one projection applies to a link.
+#define RD_CHAIN_PROJECT_MAX_TURN 0.35f
+
+// Contacts are soft (the world's contact hertz) and a chain's joint springs are stiff, so a spring pressing a link onto a
+// collider of its set (her body copies, the joints' colliders) settles centimetres inside it: a skirt held in its
+// styled shape pressed into her thighs as she sat. After a step, each link overlapping a collider it meets (filters,
+// pair exclusions) is turned about its joint anchor out of it, with the links hanging from it, as the classic springs
+// place their tails outside their colliders, and its velocity into the collider is removed. A link whose anchor is inside the collider cannot leave it
+// by turning and is left to the contact rules. Links [first, first + count); returns the number of links turned.
+EMSCRIPTEN_KEEPALIVE int rd_chains_project( rdChains* c, int first, int count )
+{
+	if ( !chainOk( c, first, count ) )
+		return RD_ERR_INDEX;
+	int turned = 0;
+	for ( int i = first; i < first + count; ++i )
+	{
+		if ( !c->isLink[i] || B3_IS_NULL( c->shapes[i] ) )
+			continue;
+		b3Filter lf = b3Shape_GetFilter( c->shapes[i] );
+		bool moved = false;
+		for ( int d = 0; d < c->count; ++d )
+		{
+			int slot = c->slot[d];
+			if ( slot < 0 || ( c->ignoreSlots[i] >> slot ) & 1u )
+				continue;
+			b3Filter df = b3Shape_GetFilter( c->shapes[d] );
+			if ( ( lf.categoryBits & df.maskBits ) == 0 || ( df.categoryBits & lf.maskBits ) == 0 )
+				continue;
+			b3Vec3 la, lb, ca, cb;
+			float lr, cr;
+			if ( !chainRoundShape( c->shapes[i], &la, &lb, &lr ) || !chainRoundShape( c->shapes[d], &ca, &cb, &cr ) )
+				continue;
+			b3Vec3 pl, pc;
+			chainClosestPoints( la, lb, ca, cb, &pl, &pc );
+			b3Vec3 gap = b3Sub( pl, pc );
+			float dist = b3Length( gap );
+			float pen = lr + cr - dist;
+			if ( pen <= RD_CHAIN_PROJECT_SLOP || dist < 1.0e-5f )
+				continue;
+			b3WorldTransform pt = b3Body_GetTransform( c->bodies[c->parent[i]] );
+			const float* an = c->anchor + 3 * i;
+			b3Vec3 anchor = b3Add( b3RotateVector( pt.q, ( b3Vec3 ){ an[0], an[1], an[2] } ), pt.p );
+			if ( chainSurfaceDistance( c->shapes[d], anchor ) < RD_CHAIN_ANCHOR_SLOP )
+				continue;
+			b3Vec3 n = b3MulSV( 1.0f / dist, gap );
+			b3Vec3 r = b3Sub( pl, anchor );
+			float lever = b3Length( r );
+			b3Vec3 axis = b3Cross( r, n );
+			float axisLength = b3Length( axis );
+			if ( lever < 1.0e-3f || axisLength < 1.0e-4f * lever )
+				continue;
+			// Turning by angle moves the contact point by about lever * angle along n * (|axis| / lever).
+			float reach = axisLength;
+			float angle = b3MinFloat( ( pen - 0.5f * RD_CHAIN_PROJECT_SLOP ) / reach, RD_CHAIN_PROJECT_MAX_TURN );
+			b3Quat turn = b3MakeQuatFromAxisAngle( b3MulSV( 1.0f / axisLength, axis ), angle );
+			b3BodyId id = c->bodies[i];
+			// Velocity of the contact point into the collider (relative to it) is removed by a turn about the anchor.
+			b3Vec3 vRel = b3Sub( b3Body_GetWorldPointVelocity( id, pl ), b3Body_GetWorldPointVelocity( c->bodies[d], pl ) );
+			float vn = b3Dot( vRel, n );
+			b3Vec3 dw = b3Vec3_zero;
+			if ( vn < 0.0f )
+				dw = b3MulSV( 1.0f / ( lever * lever ), b3Cross( r, b3MulSV( -vn, n ) ) );
+			// The link and everything hanging from it turn together (its children's joints stay joined).
+			for ( int k = i, above = c->parent[i]; k < c->count && c->isLink[k] && c->parent[k] == above; above = k, ++k )
+			{
+				b3BodyId kid = c->bodies[k];
+				b3WorldTransform kt = b3Body_GetTransform( kid );
+				b3Vec3 kp = b3Add( anchor, b3RotateVector( turn, b3Sub( kt.p, anchor ) ) );
+				b3Quat kq = b3NormalizeQuat( b3MulQuat( turn, kt.q ) );
+				b3Body_SetTransform( kid, kp, kq );
+				if ( vn < 0.0f )
+				{
+					b3Vec3 com = b3Add( kp, b3RotateVector( kq, b3Body_GetLocalCenter( kid ) ) );
+					b3Body_SetAngularVelocity( kid, b3Add( b3Body_GetAngularVelocity( kid ), dw ) );
+					b3Body_SetLinearVelocity( kid, b3Add( b3Body_GetLinearVelocity( kid ), b3Cross( dw, b3Sub( com, anchor ) ) ) );
+				}
+			}
+			moved = true;
+		}
+		turned += moved ? 1 : 0;
+	}
+	return turned;
 }
 
 // Drives of links [first, first + count): io[13 i ..] spring hertz, spring damping ratio, linear damping, angular

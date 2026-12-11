@@ -277,6 +277,15 @@ export class ChainSet {
     return awake;
   }
 
+  /**
+   * After a step: turns each of links [first, first + count) that overlaps a collider of this set it meets out of it
+   * about its joint anchor and removes its velocity into it (contacts are soft against the joint springs). Returns the
+   * number of links turned.
+   */
+  project(first: number, count: number): number {
+    return this.check("chains project", this.live().call("rd_chains_project", this.handle, first, count));
+  }
+
   /** Body masses (kg; 0 for drivers). */
   masses(first: number, count: number): Float32Array {
     const e = this.live();

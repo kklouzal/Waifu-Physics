@@ -185,7 +185,7 @@ test("a light helper link carrying a heavy one: its mass and inertia are floored
 });
 
 /** A hanging 3-link chain and a kinematic capsule collider on its own bone (category 16). */
-function hangingWithCollider(e: PhysicsEngine, colliderAt: THREE.Vector3, linkRadius = 0.01) {
+function hangingWithCollider(e: PhysicsEngine, colliderAt: THREE.Vector3, linkRadius = 0.01, over: Partial<ChainLinkParams> = {}) {
   const w = world(e, 16);
   const c = chain(3, 0.06, [0, -1, 0]);
   const holder = new THREE.Object3D();
@@ -193,11 +193,11 @@ function hangingWithCollider(e: PhysicsEngine, colliderAt: THREE.Vector3, linkRa
   c.root.add(holder);
   c.root.updateMatrixWorld(true);
   const collider = { bone: holder, c1: new THREE.Vector3(0, 0, -0.1), c2: new THREE.Vector3(0, 0, 0.1), radius: 0.04, category: 16, mask: 8 };
-  const rig = new ChainRig(w, [{ parent: c.root, bones: c.bones, restLocal: c.bones.map((b) => b.quaternion.clone()), tail: c.tail, links: c.bones.map(() => params({ mask: 1 | 16, radius: linkRadius })) }], [collider], [], { maxHertz: 120 });
+  const rig = new ChainRig(w, [{ parent: c.root, bones: c.bones, restLocal: c.bones.map((b) => b.quaternion.clone()), tail: c.tail, links: c.bones.map(() => params({ mask: 1 | 16, radius: linkRadius, ...over })) }], [collider], [], { maxHertz: 120 });
   return { w, c, holder, rig };
 }
 
-test("contacts: a collider over a link's joint anchor is passed (it cannot be resolved), one below the anchor pushes the link aside", async () => {
+test("contacts: a collider over a link's joint anchor is passed (it cannot be resolved), one below the anchor pushes the link aside and out of it", async () => {
   const e = await engine();
   // The collider covers the first joint (the anchor at the root): no fight, the chain hangs at rest through it.
   const covered = hangingWithCollider(e, new THREE.Vector3(0.01, -0.01, 0));
@@ -218,11 +218,25 @@ test("contacts: a collider over a link's joint anchor is passed (it cannot be re
     stretch = Math.max(stretch, below.rig.metrics().stretchMax);
   }
   const m = below.rig.metrics();
-  assert.ok(m.penetrationMax < 0.006, `below: penetration ${m.penetrationMax} m`);
+  // Turned out of the collider after each step (contacts alone, soft against the springs, left 4-6 mm).
+  assert.ok(m.penetrationMax < 0.0015, `below: penetration ${m.penetrationMax} m`);
   assert.ok(m.deviationMax > 0.03, `below: pushed aside ${m.deviationMax} rad`);
   assert.ok(stretch < 0.002, `below: stretch ${stretch} m`);
   below.rig.dispose();
   below.w.dispose();
+});
+
+test("contacts: a stiff chain pressed into a collider (a skirt held in its shape as the thigh rises) rests outside it", async () => {
+  const e = await engine();
+  // Stiff (sag 0.02 rad): the springs hold the chain where the collider is; soft contacts alone leave it inside.
+  const pressed = hangingWithCollider(e, new THREE.Vector3(0.035, -0.13, 0), 0.01, { sag: 0.02, zeta: 0.5 });
+  for (let i = 0; i < 180; i++) step(pressed.rig, pressed.w, pressed.c.root);
+  const m = pressed.rig.metrics();
+  assert.ok(m.penetrationAnyMax < 0.0015, `pressed: ${m.penetrationAnyMax} m inside`);
+  assert.ok(m.stretchMax < 0.002, `pressed: stretch ${m.stretchMax} m`);
+  assert.ok(pressed.rig.projected > 0, "turned out after steps");
+  pressed.rig.dispose();
+  pressed.w.dispose();
 });
 
 test("contacts: a collider swept through a chain faster than the contact margin per step does not fling it", async () => {

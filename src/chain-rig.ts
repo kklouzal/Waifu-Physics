@@ -370,6 +370,8 @@ export class ChainRig {
   resets = 0;
   /** Chains placed back on their bones after a joint failed (CHAIN_BREAK_DISTANCE). */
   recoveries = 0;
+  /** Link turns out of the rig's colliders after steps (ChainSet.project), summed. */
+  projected = 0;
   private readonly linkRead: Float32Array;
   private readonly driverRead: Float32Array;
 
@@ -788,9 +790,14 @@ export class ChainRig {
     this.set.track(0, this.drivers.length, o, dt);
   }
 
-  /** After a world step: the links' local rotations (one call); chains with a failed joint are placed back in their drawn shape. */
+  /**
+   * After a world step: links overlapping the rig's colliders are turned out of them (contacts are soft against the
+   * joint springs: a skirt held in its styled shape settled centimetres into her thighs as she sat), then the links'
+   * local rotations are read (one call); chains with a failed joint are placed back in their drawn shape.
+   */
   postStep(): void {
     this.prevLocal.set(this.curLocal);
+    if (this.links.length) this.projected += this.set.project(this.firstLink, this.links.length);
     this.awake = this.links.length ? this.set.readLocal(this.firstLink, this.links.length, this.curLocal) : 0;
     this.recoverBroken();
   }

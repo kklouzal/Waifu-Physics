@@ -123,6 +123,11 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   A millimetre mount carrying a heavy part (a wing, a bag) would need a spring far above the cap and hang well off its
   pose; links of such joints get the inertia the spring needs at `CHAIN_DRIVE_HEADROOM` (0.8) of the cap, a tiny share
   of what the joint carries.
+- Resting contacts: Box3D contacts are soft (the world's contact hertz) and the joint springs are stiff, so a spring
+  pressing a link onto a collider of its set settled millimetres to centimetres inside it. After each step
+  (`ChainSet.project`, called by `postStep`) a link overlapping a collider it meets is turned about its joint anchor
+  out of it, with the links hanging from it, and its velocity into it is removed (`projected` counts turns); a link
+  anchored inside the collider is left to the contact rules.
 - Failed joints: under accelerations beyond what the solver resolves at the world's substeps (a fling at about 20 g on
   millimetre links) a chain of short stiff links can run away into a spin that never settles. A chain with a link
   `CHAIN_BREAK_DISTANCE` (5 cm) off its joint anchor (or a non-finite state) is placed back in the shape its bones are
