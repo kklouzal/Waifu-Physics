@@ -48,7 +48,9 @@ Helpers for animated characters:
   move the shown sole. This moves the foot capsules so they touch the floor where the shown soles do.
 - `Ragdoll.filterCurrentOverlaps()`: bodies that touch in the current animated pose (a hand on the lap or the
   hip) stop colliding with each other before they become dynamic, so they are not pushed apart.
-- `Ragdoll.setSphericalParent(index, rotation)` changes a spherical joint's parent-local orientation
+- `Ragdoll.setJointParent(index, rotation, type)` changes a joint's parent-local orientation.
+  Use its spec type (`"spherical"` or `"revolute"`). For a hinge this also changes the zero bend.
+  `Ragdoll.setSphericalParent(index, rotation)` is the spherical-only form. Both change the reference
   without moving its anchors. Call before `drive` on each affected step. This keeps the target in world
   space as the limit frame moves. Restore the original `spec.joints[index].frameA.quaternion` before
   reusing the ragdoll. An antipodal swing has no twist axis and is rejected.

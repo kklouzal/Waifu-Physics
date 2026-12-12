@@ -2341,13 +2341,13 @@ EMSCRIPTEN_KEEPALIVE int rd_world_profile( const rdWorld* w, float* out )
 	return 0;
 }
 
-// Reorient the spherical limit basis on the parent without moving the
+// Reorient the limit basis on the parent without moving the
 // anchor or replacing the joint. The next drive uses the same basis.
-EMSCRIPTEN_KEEPALIVE int rd_spherical_parent( rdWorld* w, int joint, const float* rotation )
+static int setJointParent( rdWorld* w, int joint, const float* rotation, int kind )
 {
 	if ( w == NULL )
 		return RD_ERR_STATE;
-	if ( joint < 0 || joint >= w->jointCount || w->jointKind[joint] != RD_JOINT_SPHERICAL )
+	if ( joint < 0 || joint >= w->jointCount || w->jointKind[joint] != kind )
 		return RD_ERR_INDEX;
 	b3JointId id = w->joints[joint];
 	b3Transform frame = b3Joint_GetLocalFrameA( id );
@@ -2363,4 +2363,14 @@ EMSCRIPTEN_KEEPALIVE int rd_spherical_parent( rdWorld* w, int joint, const float
 		return RD_ERR_PARAM;
 	b3Joint_SetLocalFrameA( id, frame );
 	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int rd_spherical_parent( rdWorld* w, int joint, const float* rotation )
+{
+	return setJointParent( w, joint, rotation, RD_JOINT_SPHERICAL );
+}
+
+EMSCRIPTEN_KEEPALIVE int rd_revolute_parent( rdWorld* w, int joint, const float* rotation )
+{
+	return setJointParent( w, joint, rotation, RD_JOINT_REVOLUTE );
 }

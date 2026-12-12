@@ -254,9 +254,14 @@ export class Ragdoll {
   /** Reorient a spherical joint before drive(). The limit frame and world-space
    * target conversion move together. Pass the original frame A rotation to restore. */
   setSphericalParent(index: number, rotation: THREE.Quaternion): void {
+    this.setJointParent(index, rotation, "spherical");
+  }
+
+  /** Move a joint's limit and drive frame together, including a hinge's zero bend. */
+  setJointParent(index: number, rotation: THREE.Quaternion, type: "spherical" | "revolute"): void {
     if (!Number.isInteger(index) || index < 0 || index >= this.jointCount) throw new RangeError("ragdoll: invalid joint index");
     rotation.toArray(this.parentRotation);
-    this.world.setSphericalParent(this.jointFirst + index, this.parentRotation);
+    this.world.setJointParent(this.jointFirst + index, this.parentRotation, type);
     this.parentFrames[index]!.fromArray(this.parentRotation).normalize();
   }
 

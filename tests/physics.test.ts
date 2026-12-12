@@ -547,13 +547,17 @@ test("opposite quaternion signs drive the same principal hinge angle", async () 
 test("direct revolute drives accept equivalent target angles across turns", async () => {
   for (const build of ["scalar", "simd"] as const) {
     const e = await engine(build);
-    const drive = (angle: number) => {
+    const drive = (angle: number, shift = 0) => {
       const world = e.createWorld({ gravity: [0, 0, 0] });
       try {
         const capsule = { c1: [0, -0.05, 0], c2: [0, 0.05, 0], radius: 0.03, density: 1000 };
         const a = world.addCapsule([0, 1, 0, 0, 0, 0, 1], capsule);
         const b = world.addCapsule([0, 0.8, 0, 0, 0, 0, 1], capsule);
         const j = world.addRevolute(a, b, [0, -0.1, 0, 0, 0, 0, 1, 0, 0.1, 0, 0, 0, 0, 1], -2, 2, 0);
+        if (shift) {
+          assert.throws(() => world.setSphericalParent(j, [0, 0, 0, 1]), PhysicsInputError);
+          world.setJointParent(j, [0, 0, Math.sin(shift / 2), Math.cos(shift / 2)], "revolute");
+        }
         world.drive(j, 1, Float32Array.of(angle, 0, 0, 0, 5, 1));
         for (let step = 0; step < 6; step++) world.step(1 / 60);
         const states = new Float32Array(2 * BODY_STATE_FLOATS);
@@ -568,5 +572,8 @@ test("direct revolute drives accept equivalent target angles across turns", asyn
     assert.notDeepEqual(bent, drive(0));
     assert.deepEqual(drive(1 - fullTurn), bent);
     assert.deepEqual(drive(1 + fullTurn), bent);
+    const shifted = drive(0, 1);
+    assert.notDeepEqual(shifted, drive(0));
+    assert.ok(shifted.every((x, i) => Math.abs(x - bent[i]!) < 1e-4), "rotating the reference shifts the hinge target");
   }
 });

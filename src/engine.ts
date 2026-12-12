@@ -116,7 +116,7 @@ export async function loadPhysicsEngine(options: LoadPhysicsEngineOptions): Prom
   const module = await Promise.race([created, failed]);
   // Minified exports are positional. Reject a stale binary before the
   // first allocation can dispatch through a mismatched loader.
-  if (typeof module._malloc !== "function" || typeof module._rd_spherical_parent !== "function") {
+  if (typeof module._malloc !== "function" || typeof module._rd_spherical_parent !== "function" || typeof module._rd_revolute_parent !== "function") {
     throw new Error("waifu-physics: WASM binary does not match the loader");
   }
   return new PhysicsEngine(module, build, performance.now() - started);
@@ -356,9 +356,16 @@ export class PhysicsWorld {
 
   /** Parent-local spherical frame orientation (xyzw). Preserves both anchors. */
   setSphericalParent(joint: number, rotation: ArrayLike<number>): void {
+    this.setJointParent(joint, rotation, "spherical");
+  }
+
+  /** Reorient a joint in the parent frame, retaining the original anchor. */
+  setJointParent(joint: number, rotation: ArrayLike<number>, type: "spherical" | "revolute"): void {
     const e = this.live();
-    if (!Number.isInteger(joint) || joint < 0 || joint >= MAX_WORLD_JOINTS) throw new PhysicsInputError("setSphericalParent", -4);
-    checkCode("setSphericalParent", e.call("rd_spherical_parent", this.handle, joint, e.put(0, rotation, 4)));
+    const operation = type === "spherical" ? "setSphericalParent" : "setRevoluteParent";
+    if (!Number.isInteger(joint) || joint < 0 || joint >= MAX_WORLD_JOINTS) throw new PhysicsInputError(operation, -4);
+    if (type !== "spherical" && type !== "revolute") throw new PhysicsInputError(operation, -5);
+    checkCode(operation, e.call(type === "spherical" ? "rd_spherical_parent" : "rd_revolute_parent", this.handle, joint, e.put(0, rotation, 4)));
   }
 
   addRevolute(a: number, b: number, frames: ArrayLike<number>, lower: number, upper: number, friction: number): number {
