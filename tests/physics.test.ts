@@ -433,3 +433,75 @@ test("capsule fit: a limb's axis runs through its cross-section centre, the head
   const offCentre = head.b.clone().sub(headCentre).setY(0).length();
   assert.ok(offCentre < 0.01, `skull centre ${offCentre} m off the head's centre despite the face`);
 });
+
+test("spherical parent edits preserve anchors and the world-space drive, with both WASM builds", async () => {
+  for (const build of ["scalar", "simd"] as const) {
+    const e = await engine(build);
+    const { spec } = rig();
+    const world = e.createWorld({ gravity: [0, 0, 0] });
+    try {
+      const frames = restFrames(spec);
+      const rd = new Ragdoll(world, spec, { scale: 1, massKg: 55, frames, kinematic: true, frictionShare: 0 });
+      const index = spec.joints.findIndex(j => j.group === "ankle");
+      const joint = spec.joints[index]!;
+      const rest = joint.frameA.quaternion.clone();
+      const hinge = spec.joints.findIndex(j => j.type === "revolute");
+      assert.throws(() => rd.setSphericalParent(hinge, rest), PhysicsInputError);
+      assert.throws(() => rd.setSphericalParent(index, new THREE.Quaternion(0, 0, 0, 0)), PhysicsInputError);
+      assert.throws(() => world.setSphericalParent(rd.jointFirst + index, [NaN, 0, 0, 1]), PhysicsInputError);
+      assert.throws(() => rd.setSphericalParent(-1, rest), RangeError);
+      assert.throws(() => world.setSphericalParent(2 ** 32, rest.toArray()), PhysicsInputError);
+      rd.setKinematic(false, [joint.child]);
+      const hertz = new Float32Array(rd.jointCount).fill(5);
+      const damping = new Float32Array(rd.jointCount).fill(1);
+      const frame = new THREE.Quaternion();
+      const step = (angle: number) => {
+        frame.setFromAxisAngle(new THREE.Vector3(0, 0, 1), angle).premultiply(rest);
+        rd.setSphericalParent(index, frame);
+        rd.drive(frames, hertz, damping);
+        world.step(1 / 60);
+        rd.read();
+        return new THREE.Quaternion().fromArray(rd.state, joint.child * BODY_STATE_FLOATS + 3).normalize()
+          .angleTo(spec.bodies[joint.child]!.quaternion);
+      };
+      for (let i = 0; i < 10; i++) assert.ok(step(joint.twist * 0.5) < 1e-4);
+      assert.ok(step(joint.twist + 0.35) > 0.01, "the native limit follows the new frame");
+      // The drive settles asymptotically. Check the initial return and
+      // the eventual resting angle separately.
+      for (let i = 0; i < 40; i++) step(0);
+      assert.ok(step(0) < 0.01);
+      for (let i = 0; i < 200; i++) step(0);
+      const residual = step(0);
+      assert.ok(residual < 1e-3, `restored drive residual ${residual} rad`);
+      assert.ok(joint.frameA.quaternion.equals(rest), "the shared spec is unchanged");
+      rd.dispose();
+      assert.throws(() => world.setSphericalParent(rd.jointFirst + index, rest.toArray()), PhysicsInputError);
+    } finally {
+      world.dispose();
+    }
+  }
+});
+
+test("an antipodal parent frame is rejected before the twist Jacobian becomes singular", async () => {
+  for (const build of ["scalar", "simd"] as const) {
+    const world = (await engine(build)).createWorld({ gravity: [0, 0, 0], subSteps: 16 });
+    try {
+      const capsule = { c1: [0, -0.05, 0], c2: [0, 0.05, 0], radius: 0.03, density: 1000 };
+      const a = world.addCapsule([0, 1, 0, 0, 0, 0, 1], capsule);
+      const b = world.addCapsule([0, 0.8, 0, 0, 0, 0, 1], capsule);
+      const joint = world.addSpherical(a, b, [0, -0.1, 0, 0, 0, 0, 1, 0, 0.1, 0, 0, 0, 0, 1], 1, -1, 1, 0);
+      for (const w of [0, 1e-21]) {
+        assert.throws(() => world.setSphericalParent(joint, [1, 0, 0, w]), (error: unknown) => error instanceof PhysicsInputError && error.code === -5);
+      }
+      world.drive(joint, 1, Float32Array.of(0, 0, 0, 1, 5, 1));
+      world.step(1 / 60);
+      const states = new Float32Array(2 * BODY_STATE_FLOATS);
+      world.read(a, 2, states);
+      assert.ok(states.every(Number.isFinite));
+      assert.ok(Math.abs(states[1]! - 1) < 1e-6);
+      assert.ok(Math.abs(states[BODY_STATE_FLOATS + 1]! - 0.8) < 1e-6);
+    } finally {
+      world.dispose();
+    }
+  }
+});

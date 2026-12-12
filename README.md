@@ -48,6 +48,10 @@ Helpers for animated characters:
   move the shown sole. This moves the foot capsules so they touch the floor where the shown soles do.
 - `Ragdoll.filterCurrentOverlaps()`: bodies that touch in the current animated pose (a hand on the lap or the
   hip) stop colliding with each other before they become dynamic, so they are not pushed apart.
+- `Ragdoll.setSphericalParent(index, rotation)` changes a spherical joint's parent-local orientation
+  without moving its anchors. Call before `drive` on each affected step. This keeps the target in world
+  space as the limit frame moves. Restore the original `spec.joints[index].frameA.quaternion` before
+  reusing the ragdoll. An antipodal swing has no twist axis and is rejected.
 - `Ragdoll.setKinematic(kinematic, bodies)` and `Ragdoll.track(frames, dt)`: a partial ragdoll (one limb
   dynamic on kinematic parents that follow the animation).
 - `Ragdoll.grabRetune(options, rampS)` and `grabFade(k)`: change the grip gradually, and let go gradually.
@@ -170,6 +174,7 @@ empty body, so such a spec never reaches the engine.
 
 ## Building
 
+Deploy the loader and both binaries together with versioned URLs. Their minified exports are positional.
 The committed modules are `wasm/box3d.simd.wasm`, `wasm/box3d.scalar.wasm` and their shared loader
 `wasm/box3d.mjs`, with `wasm/SHA256SUMS`. To rebuild them, install emsdk 7.0.4 and run:
 

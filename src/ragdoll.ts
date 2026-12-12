@@ -74,6 +74,8 @@ export class Ragdoll {
   readonly state: Float32Array;
   readonly filteredPairs: Array<[number, number]>;
   private readonly drives: Float32Array;
+  private readonly parentFrames: THREE.Quaternion[];
+  private readonly parentRotation = new Float32Array(4);
   private readonly speedLimits: Float32Array;
   private readonly kinematic: Uint8Array;
   private readonly rotation = new THREE.Quaternion();
@@ -94,6 +96,7 @@ export class Ragdoll {
     const n = spec.bodies.length;
     if (frames.length < n * FRAME_FLOATS) throw new Error("ragdoll: initial frames too short");
     this.n = n;
+    this.parentFrames = spec.joints.map(j => j.frameA.quaternion.clone());
     const distal = options.distalFriction ?? 0.7;
     // Contiguous indices for the batch calls (a world that replaced bodies has free slots scattered).
     world.reserveBodies(n);
@@ -248,6 +251,15 @@ export class Ragdoll {
     this.read();
   }
 
+  /** Reorient a spherical joint before drive(). The limit frame and world-space
+   * target conversion move together. Pass the original frame A rotation to restore. */
+  setSphericalParent(index: number, rotation: THREE.Quaternion): void {
+    if (!Number.isInteger(index) || index < 0 || index >= this.jointCount) throw new RangeError("ragdoll: invalid joint index");
+    rotation.toArray(this.parentRotation);
+    this.world.setSphericalParent(this.jointFirst + index, this.parentRotation);
+    this.parentFrames[index]!.fromArray(this.parentRotation).normalize();
+  }
+
   /**
    * Drives every joint toward the target pose (world frames, FRAME_FLOATS per body) with spring hertz
    * hertz[j] x loadFactor[j] (capped) and damping ratio damping[j]. With `hipRange`, a hip whose current
@@ -260,7 +272,7 @@ export class Ragdoll {
       const j = spec.joints[k]!;
       const pa = j.parent * FRAME_FLOATS + 3;
       const pb = j.child * FRAME_FLOATS + 3;
-      qa.set(target[pa]!, target[pa + 1]!, target[pa + 2]!, target[pa + 3]!).multiply(j.frameA.quaternion);
+      qa.set(target[pa]!, target[pa + 1]!, target[pa + 2]!, target[pa + 3]!).multiply(this.parentFrames[k]!);
       qb.set(target[pb]!, target[pb + 1]!, target[pb + 2]!, target[pb + 3]!).multiply(j.frameB.quaternion);
       qc.copy(qa).invert().multiply(qb).normalize();
       const o = k * DRIVE_FLOATS;

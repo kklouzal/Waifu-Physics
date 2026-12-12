@@ -2337,3 +2337,27 @@ EMSCRIPTEN_KEEPALIVE int rd_world_profile( const rdWorld* w, float* out )
 	out[8] = p.relaxImpulses;
 	return 0;
 }
+
+// Reorient the spherical limit basis on the parent without moving the
+// anchor or replacing the joint. The next drive uses the same basis.
+EMSCRIPTEN_KEEPALIVE int rd_spherical_parent( rdWorld* w, int joint, const float* rotation )
+{
+	if ( w == NULL )
+		return RD_ERR_STATE;
+	if ( joint < 0 || joint >= w->jointCount || w->jointKind[joint] != RD_JOINT_SPHERICAL )
+		return RD_ERR_INDEX;
+	b3JointId id = w->joints[joint];
+	b3Transform frame = b3Joint_GetLocalFrameA( id );
+	int err = readQuat( rotation, &frame.q );
+	if ( err != 0 )
+		return err;
+	// Box3D divides by cos²(swing/2) in the twist Jacobian. Reject an
+	// antipodal basis before committing it, including float underflow.
+	b3Quat a = b3MulQuat( b3Body_GetRotation( b3Joint_GetBodyA( id ) ), frame.q );
+	b3Quat b = b3MulQuat( b3Body_GetRotation( b3Joint_GetBodyB( id ) ), b3Joint_GetLocalFrameB( id ).q );
+	b3Quat relative = b3InvMulQuat( a, b );
+	if ( !( relative.s * relative.s + relative.v.z * relative.v.z > FLT_MIN ) )
+		return RD_ERR_PARAM;
+	b3Joint_SetLocalFrameA( id, frame );
+	return 0;
+}

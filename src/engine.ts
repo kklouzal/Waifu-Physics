@@ -114,6 +114,11 @@ export async function loadPhysicsEngine(options: LoadPhysicsEngineOptions): Prom
     printErr: (text) => console.warn("[box3d]", text)
   });
   const module = await Promise.race([created, failed]);
+  // Minified exports are positional. Reject a stale binary before the
+  // first allocation can dispatch through a mismatched loader.
+  if (typeof module._malloc !== "function" || typeof module._rd_spherical_parent !== "function") {
+    throw new Error("waifu-physics: WASM binary does not match the loader");
+  }
   return new PhysicsEngine(module, build, performance.now() - started);
 }
 
@@ -347,6 +352,13 @@ export class PhysicsWorld {
   addSpherical(a: number, b: number, frames: ArrayLike<number>, cone: number, twistLo: number, twistHi: number, friction: number): number {
     const e = this.live();
     return checkCode("addSpherical", e.call("rd_add_spherical", this.handle, a, b, e.put(0, frames, 14), e.put(16, [cone, twistLo, twistHi, friction])));
+  }
+
+  /** Parent-local spherical frame orientation (xyzw). Preserves both anchors. */
+  setSphericalParent(joint: number, rotation: ArrayLike<number>): void {
+    const e = this.live();
+    if (!Number.isInteger(joint) || joint < 0 || joint >= MAX_WORLD_JOINTS) throw new PhysicsInputError("setSphericalParent", -4);
+    checkCode("setSphericalParent", e.call("rd_spherical_parent", this.handle, joint, e.put(0, rotation, 4)));
   }
 
   addRevolute(a: number, b: number, frames: ArrayLike<number>, lower: number, upper: number, friction: number): number {
