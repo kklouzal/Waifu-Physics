@@ -431,7 +431,10 @@ EMSCRIPTEN_KEEPALIVE int rd_drive( rdWorld* w, int first, int count, float* driv
 		}
 		else
 		{
-			b3RevoluteJoint_SetTargetAngle( id, d[0] );
+			// The public drive accepts radians, but Box3D requires a
+			// principal angle even though its spring unwinds the error.
+			float target = fabsf( d[0] ) > B3_PI ? b3UnwindAngle( d[0] ) : d[0];
+			b3RevoluteJoint_SetTargetAngle( id, target );
 			b3RevoluteJoint_EnableSpring( id, d[4] > 0.0f );
 			b3RevoluteJoint_SetSpringHertz( id, d[4] );
 			b3RevoluteJoint_SetSpringDampingRatio( id, d[5] );

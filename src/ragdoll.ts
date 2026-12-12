@@ -282,7 +282,10 @@ export class Ragdoll {
         this.drives[o + 2] = qc.z;
         this.drives[o + 3] = qc.w;
       } else {
-        this.drives[o] = 2 * Math.atan2(qc.z, qc.w);
+        // Choose the same hemisphere as Box3D's twist measurement.
+        // A near-zero bend must not round to a full turn in Float32.
+        const flip = qc.w < 0 || (qc.w === 0 && qc.z < 0);
+        this.drives[o] = flip ? 2 * Math.atan2(-qc.z, -qc.w) : 2 * Math.atan2(qc.z, qc.w);
         this.drives[o + 1] = 0;
         this.drives[o + 2] = 0;
         this.drives[o + 3] = 0;
@@ -311,13 +314,25 @@ export class Ragdoll {
     // Character axes in world (the spec's axes are root-local).
     f.copy(this.spec.axes.forward).applyQuaternion(this.rotation);
     l.copy(this.spec.axes.left).multiplyScalar(this.spec.bodies[j.child]!.side).applyQuaternion(this.rotation);
-    // Flexion and abduction are each measured against "down" (atan2). With a horizontal thigh (sitting,
-    // legs out front) the abduction term grows large, so such hips are stiffened too: the grab tuning was
-    // measured with this term, and a swing-vector ellipse (exact anatomy) let free legs leave the range
-    // more in torso lifts (review 8, 2026-12-09: kept pending a retune).
+    // Preserve the calibrated projected angles in upright lifts. As the
+    // thigh approaches horizontal, one projection can shrink to zero or
+    // flip by pi. Resolve the swing in the tangent plane about down there.
     const down = -d.y;
-    const flex = Math.atan2(d.dot(f), down) / (Math.PI / 180);
-    const abd = Math.atan2(d.dot(l), down) / (Math.PI / 180);
+    const forward = d.dot(f);
+    const lateral = d.dot(l);
+    let flex = Math.atan2(forward, down);
+    let abd = Math.atan2(lateral, down);
+    if (down < 0.5) {
+      const span = Math.hypot(forward, lateral);
+      if (span > 0) {
+        const radians = Math.atan2(span, down);
+        const projected = THREE.MathUtils.smoothstep(down, 0, 0.5);
+        flex = THREE.MathUtils.lerp(forward / span * radians, flex, projected);
+        abd = THREE.MathUtils.lerp(lateral / span * radians, abd, projected);
+      }
+    }
+    flex *= 180 / Math.PI;
+    abd *= 180 / Math.PI;
     const fx = flex / (flex >= 0 ? range.flexion : range.extension);
     const ax = abd / (abd >= 0 ? range.abduction : range.adduction);
     return Math.max(0, Math.hypot(fx, ax) - 1);

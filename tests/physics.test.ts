@@ -7,6 +7,7 @@ import {
   buildRagdollSpec,
   segmentDistance,
   DEFAULT_HIP_RANGE,
+  DRIVE_FLOATS,
   FRAME_FLOATS,
   loadPhysicsEngine,
   MAX_WORLD_BODIES,
@@ -379,6 +380,11 @@ test("hip range: a thigh within its range has no excess; past flexion, extension
   assert.equal(excessAt(0, 0), 0);
   assert.equal(excessAt(45, 5), 0, "forward and out");
   assert.equal(excessAt(15, -10), 0, "forward and in");
+  // There is no side swing in a forward leg. The frontal projection
+  // reverses as it passes horizontal, even though the hip is still in range.
+  for (const degrees of [89.9, 90, 90.1, 110]) {
+    assert.equal(excessAt(degrees, 0), 0, `forward at ${degrees} degrees`);
+  }
   assert.ok(excessAt(140, 0) > 0.1, "past flexion");
   assert.ok(excessAt(-40, 0) > 0.4, "past extension");
   assert.ok(excessAt(0, 65) > 0.2, "past abduction");
@@ -503,5 +509,64 @@ test("an antipodal parent frame is rejected before the twist Jacobian becomes si
     } finally {
       world.dispose();
     }
+  }
+});
+
+test("opposite quaternion signs drive the same principal hinge angle", async () => {
+  const { spec } = rig();
+  const world = (await engine()).createWorld();
+  try {
+    const frames = restFrames(spec);
+    const rd = new Ragdoll(world, spec, { scale: 1, massKg: 55, frames });
+    const hinge = spec.joints.findIndex(j => j.group === "knee");
+    const j = spec.joints[hinge]!;
+    const parent = new THREE.Quaternion().fromArray(frames, j.parent * FRAME_FLOATS + 3);
+    const drive = world.drive.bind(world);
+    let actual = NaN;
+    world.drive = (first, count, values) => {
+      actual = values[DRIVE_FLOATS * hinge]!;
+      drive(first, count, values);
+    };
+    const hz = new Float32Array(rd.jointCount).fill(2);
+    const damping = new Float32Array(rd.jointCount).fill(1);
+    for (const angle of [-0.04, 1e-7, 1.8]) {
+      const child = parent.clone().multiply(j.frameA.quaternion)
+        .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), angle))
+        .multiply(j.frameB.quaternion.clone().invert());
+      for (const sign of [1, -1]) {
+        frames.set(child.toArray().map(x => sign * x), j.child * FRAME_FLOATS + 3);
+        rd.drive(frames, hz, damping);
+        assert.ok(Math.abs(actual - angle) < (angle === 1e-7 ? 1e-8 : 2e-7), `expected ${angle} rad, got ${actual}`);
+      }
+    }
+  } finally {
+    world.dispose();
+  }
+});
+
+test("direct revolute drives accept equivalent target angles across turns", async () => {
+  for (const build of ["scalar", "simd"] as const) {
+    const e = await engine(build);
+    const drive = (angle: number) => {
+      const world = e.createWorld({ gravity: [0, 0, 0] });
+      try {
+        const capsule = { c1: [0, -0.05, 0], c2: [0, 0.05, 0], radius: 0.03, density: 1000 };
+        const a = world.addCapsule([0, 1, 0, 0, 0, 0, 1], capsule);
+        const b = world.addCapsule([0, 0.8, 0, 0, 0, 0, 1], capsule);
+        const j = world.addRevolute(a, b, [0, -0.1, 0, 0, 0, 0, 1, 0, 0.1, 0, 0, 0, 0, 1], -2, 2, 0);
+        world.drive(j, 1, Float32Array.of(angle, 0, 0, 0, 5, 1));
+        for (let step = 0; step < 6; step++) world.step(1 / 60);
+        const states = new Float32Array(2 * BODY_STATE_FLOATS);
+        world.read(a, 2, states);
+        return states;
+      } finally {
+        world.dispose();
+      }
+    };
+    const fullTurn = Math.fround(2 * Math.PI);
+    const bent = drive(1);
+    assert.notDeepEqual(bent, drive(0));
+    assert.deepEqual(drive(1 - fullTurn), bent);
+    assert.deepEqual(drive(1 + fullTurn), bent);
   }
 });

@@ -155,6 +155,9 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   60 Hz x 16) for millimetre joint stretch under a whole-body hang.
 - The spherical joint has a circular cone and a twist range only. `Ragdoll.drive` takes an optional soft
   anatomical hip range (`DEFAULT_HIP_RANGE`) that stiffens a hip whose swing leaves an elliptical range.
+  Upright postures retain the calibrated front and side projections. From 60 to 90 degrees away
+  from straight down, the measurement blends into the forward and lateral components of the
+  swing itself so that a horizontal forward thigh does not register a sudden sideways turn.
 
 ## WASM boundary
 
