@@ -187,10 +187,54 @@ function dominantBones(si: SkinAttribute, sw: SkinAttribute): Uint32Array {
   return out;
 }
 
+// Restarting the stride on each primitive rounds every partial interval up.
+// Preserve the existing sample set whenever it fits. Otherwise spread the
+// surplus across the largest spans, protecting first and last samples in
+// preference to interiors and one sample per primitive in preference to two.
+function sampleLimits(meshes: readonly THREE.SkinnedMesh[], stride: number, budget: number): number[] | undefined {
+  if (stride === 1 || meshes.length < 2) return;
+  const limits = meshes.map(mesh => {
+    const a = mesh.geometry.attributes;
+    return a.skinIndex && a.skinWeight && mesh.skeleton ? Math.ceil(a.position!.count / stride) : 0;
+  });
+  let excess = limits.reduce((sum, n) => sum + n, 0) - budget;
+  if (excess <= 0) return;
+  const active: number[] = [];
+  limits.forEach((n, i) => { if (n) active.push(i); });
+  if (budget < active.length) {
+    // There are too few slots even for one per primitive. Space the
+    // represented primitives across traversal order, including the first.
+    limits.fill(0);
+    let next = 0;
+    for (const part of active) {
+      if (next <= 0) {
+        limits[part] = 1;
+        next += active.length;
+      }
+      next -= budget;
+    }
+    return limits;
+  }
+  active.sort((a, b) => limits[b]! - limits[a]!);
+  for (const keep of [2, 1]) {
+    // Each complete pass reduces a sorted prefix uniformly. Stop at
+    // the first protected primitive, including on highly skewed rigs.
+    while (excess && limits[active[0]!]! > keep) {
+      for (const part of active) {
+        if (!excess || limits[part]! <= keep) break;
+        limits[part] = limits[part]! - 1;
+        excess--;
+      }
+    }
+  }
+  return limits;
+}
+
 /**
  * Calls `visit` with the dominant bone (largest skin weight) and world rest position of skinned vertices of
  * `meshes`, evenly strided so that at most `maxVertices` are visited in total, whose dominant bone `accept`s (default:
  * all; the stride is over every vertex either way). The vector is reused.
+ * Use a nonnegative whole number, or Infinity for an uncapped scan. Zero visits nothing.
  * Publish in-place changes to either skin attribute with Three's needsUpdate before scanning.
  */
 export function forEachSkinnedVertex(
@@ -199,10 +243,18 @@ export function forEachSkinnedVertex(
   visit: (bone: THREE.Bone, world: THREE.Vector3) => void,
   accept: (bone: THREE.Bone) => boolean = () => true
 ): void {
+  if (maxVertices === 0) return;
+  if (maxVertices !== Infinity && (!Number.isSafeInteger(maxVertices) || maxVertices < 0)) {
+    throw new RangeError("maxVertices must be a nonnegative safe integer or Infinity");
+  }
   const total = meshes.reduce((sum, mesh) => sum + mesh.geometry.attributes.position!.count, 0);
   const stride = Math.max(1, Math.ceil(total / maxVertices));
+  const limits = sampleLimits(meshes, stride, maxVertices);
   const v = new THREE.Vector3();
-  for (const mesh of meshes) {
+  for (let part = 0; part < meshes.length; part++) {
+    const mesh = meshes[part]!;
+    const limit = limits?.[part];
+    if (limit === 0) continue;
     const g = mesh.geometry;
     const si = g.attributes.skinIndex;
     const sw = g.attributes.skinWeight;
@@ -210,7 +262,19 @@ export function forEachSkinnedVertex(
     mesh.updateMatrixWorld(true);
     const count = g.attributes.position!.count;
     const dominant = dominantBones(si, sw);
-    for (let i = 0; i < count; i += stride) {
+    const end = limit === 1 ? 1 : count;
+    const samples = limit === undefined ? 0 : Math.ceil(count / stride);
+    const drop = limit === undefined ? 0 : samples - limit;
+    let skip = 0;
+    for (let i = 0; i < end; i += stride) {
+      // Distribute omissions over the interior of the original grid.
+      if (drop && i > 0 && i + stride < count) {
+        skip += drop;
+        if (skip >= samples - 2) {
+          skip -= samples - 2;
+          continue;
+        }
+      }
       const bone = mesh.skeleton.bones[dominant[i]!];
       // Skinned on the CPU only when wanted (the skinning is most of the cost).
       if (!bone || !accept(bone)) continue;
