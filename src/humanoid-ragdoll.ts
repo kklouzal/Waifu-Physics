@@ -220,14 +220,18 @@ export function forEachSkinnedVertex(
   }
 }
 
-function pct(values: readonly number[], p: number): number {
+/** Fit several quantiles of the same sample without copying and sorting it again. */
+function sorted(values: readonly number[]): Float64Array {
+  return Float64Array.from(values).sort();
+}
+
+function pct(values: Float64Array, p: number): number {
   if (!values.length) return Number.NaN;
-  const s = Float64Array.from(values).sort();
-  return s[Math.min(s.length - 1, Math.max(0, Math.round(p * (s.length - 1))))]!;
+  return values[Math.min(values.length - 1, Math.max(0, Math.round(p * (values.length - 1))))]!;
 }
 
 /** The middle of the robust extent of `values` (between the p and 1 - p quantiles). */
-function mid(values: readonly number[], p: number): number {
+function mid(values: Float64Array, p: number): number {
   return (pct(values, p) + pct(values, 1 - p)) / 2;
 }
 
@@ -334,9 +338,9 @@ export function buildRagdollSpec(
     if (row.kind === "torso") {
       const src = P.length ? P : [pos.clone()];
       if (!P.length) notes.push("no-verts");
-      const lat = src.map((p) => p.dot(L));
-      const fwd = src.map((p) => p.dot(F));
-      const up = src.map((p) => p.y);
+      const lat = sorted(src.map((p) => p.dot(L)));
+      const fwd = sorted(src.map((p) => p.dot(F)));
+      const up = sorted(src.map((p) => p.y));
       const halfW = (pct(lat, 0.9) - pct(lat, 0.1)) / 2;
       const depth = pct(fwd, 0.9) - pct(fwd, 0.1);
       radius = THREE.MathUtils.clamp(0.45 * depth, 0.05 * s16, 0.2 * s16);
@@ -377,14 +381,14 @@ export function buildRagdollSpec(
           const t = p.clone().sub(pos).dot(dir) / len;
           if (t > 0.2 && t < 0.8) d.push(p.distanceTo(axisAt(t)));
         }
-        return d;
+        return sorted(d);
       };
       // The centroid axis is kept where it fits a cylinder better than the bone line (a smaller interquartile spread
       // of the skin distances): loose sleeves or a lopsided cross-section can pull a centroid off the limb.
       const zero = new THREE.Vector3();
       const boneLine = along(zero, zero);
       const centred = along(o1, o2);
-      const spread = (d: number[]) => pct(d, 0.75) - pct(d, 0.25);
+      const spread = (d: Float64Array) => pct(d, 0.75) - pct(d, 0.25);
       const dBone = distances(boneLine);
       const dCentred = distances(centred);
       const useCentred = spread(dCentred) < spread(dBone);
@@ -411,21 +415,21 @@ export function buildRagdollSpec(
       }
       dir.normalize();
       const t = P.map((p) => p.clone().sub(pos).dot(dir));
-      const len = THREE.MathUtils.clamp(P.length ? pct(t, 0.97) : 0.1 * s16, 0.06 * s16, 0.22 * s16);
+      const len = THREE.MathUtils.clamp(P.length ? pct(sorted(t), 0.97) : 0.1 * s16, 0.06 * s16, 0.22 * s16);
       const d = P.map((p) => {
         const rel = p.clone().sub(pos);
         return rel.addScaledVector(dir, -rel.dot(dir)).length();
       });
-      radius = THREE.MathUtils.clamp(P.length ? pct(d, 0.4) : 0.025 * s16, 0.012 * s16, 0.035 * s16);
+      radius = THREE.MathUtils.clamp(P.length ? pct(sorted(d), 0.4) : 0.025 * s16, 0.012 * s16, 0.035 * s16);
       c1 = toLocal(pos.clone().addScaledVector(dir, radius));
       c2 = toLocal(pos.clone().addScaledVector(dir, Math.max(len - radius, radius * 1.2)));
     } else if (row.kind === "foot") {
       // A base meant to be worn with boots may have no foot vertices: a bone-proportioned default foot.
       const FP = P.length >= 20 ? P : null;
       if (!FP) notes.push("no-foot-verts");
-      const fwd = FP ? FP.map((p) => p.dot(F)) : [pos.dot(F) - 0.03 * height, pos.dot(F) + 0.13 * height];
-      const lat = FP ? FP.map((p) => p.dot(L)) : [pos.dot(L) - 0.03 * height, pos.dot(L) + 0.03 * height];
-      const ys = FP ? FP.map((p) => p.y) : [pos.y - 0.06 * height];
+      const fwd = sorted(FP ? FP.map((p) => p.dot(F)) : [pos.dot(F) - 0.03 * height, pos.dot(F) + 0.13 * height]);
+      const lat = sorted(FP ? FP.map((p) => p.dot(L)) : [pos.dot(L) - 0.03 * height, pos.dot(L) + 0.03 * height]);
+      const ys = sorted(FP ? FP.map((p) => p.y) : [pos.y - 0.06 * height]);
       const sole = pct(ys, 0.02);
       const width = pct(lat, 0.9) - pct(lat, 0.1);
       radius = THREE.MathUtils.clamp(Math.min(width / 2, (pos.y - sole) / 2), 0.02 * s16, 0.05 * s16);
@@ -441,15 +445,16 @@ export function buildRagdollSpec(
       // and the neck do not pull it forward or down. The capsule spans the neck base to that centre.
       const headPts = P.length ? P : [pos.clone().addScaledVector(UP, 0.12 * height)];
       if (!P.length) notes.push("no-verts");
-      const lat = headPts.map((p) => p.dot(L));
-      const top = pct(headPts.map((p) => p.y), 0.99);
-      crownY = Math.max(crownY, pct(headPts.map((p) => p.y), 0.995));
+      const lat = sorted(headPts.map((p) => p.dot(L)));
+      const ys = sorted(headPts.map((p) => p.y));
+      const top = pct(ys, 0.99);
+      crownY = Math.max(crownY, pct(ys, 0.995));
       radius = THREE.MathUtils.clamp((0.9 * (pct(lat, 0.95) - pct(lat, 0.05))) / 2, 0.05 * s16, 0.14 * s16);
       const cranium = headPts.filter((p) => p.y > top - 1.4 * radius);
       const src = cranium.length >= 30 ? cranium : headPts;
       const headC = L.clone()
-        .multiplyScalar(mid(src.map((p) => p.dot(L)), 0.05))
-        .addScaledVector(F, mid(src.map((p) => p.dot(F)), 0.05))
+        .multiplyScalar(mid(src === headPts ? lat : sorted(src.map((p) => p.dot(L))), 0.05))
+        .addScaledVector(F, mid(sorted(src.map((p) => p.dot(F))), 0.05))
         .setY(top - radius);
       c2 = toLocal(headC);
       c1 = toLocal(pos.clone().addScaledVector(UP, Math.min(0.5 * radius, Math.max(0, headC.y - pos.y))));
