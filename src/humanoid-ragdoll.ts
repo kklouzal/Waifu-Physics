@@ -157,11 +157,18 @@ export interface BuildRagdollSpecOptions {
   maxVertices?: number;
 }
 
-/** Per geometry, each vertex's dominant skin index (largest weight; skin weights never change: computed once). */
-const dominantCache = new WeakMap<THREE.BufferGeometry, Uint32Array>();
-function dominantBones(g: THREE.BufferGeometry, si: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, sw: THREE.BufferAttribute | THREE.InterleavedBufferAttribute): Uint32Array {
-  const cached = dominantCache.get(g);
-  if (cached && cached.length === si.count) return cached;
+type SkinAttribute = THREE.BufferAttribute | THREE.InterleavedBufferAttribute;
+type DominantSkin = { indexVersion: number; weightVersion: number; bones: Uint32Array };
+
+/** Geometry and skeleton identity do not identify a skin. Primitives can
+ * share the same two accessors and a fit can edit either one in place. */
+const dominantCache = new WeakMap<SkinAttribute, WeakMap<SkinAttribute, DominantSkin>>();
+function dominantBones(si: SkinAttribute, sw: SkinAttribute): Uint32Array {
+  const indexVersion = "isInterleavedBufferAttribute" in si ? si.data.version : si.version;
+  const weightVersion = "isInterleavedBufferAttribute" in sw ? sw.data.version : sw.version;
+  let weights = dominantCache.get(si);
+  const cached = weights?.get(sw);
+  if (cached && cached.indexVersion === indexVersion && cached.weightVersion === weightVersion && cached.bones.length === si.count) return cached.bones;
   const out = new Uint32Array(si.count);
   for (let i = 0; i < si.count; i++) {
     let best = 0;
@@ -175,7 +182,8 @@ function dominantBones(g: THREE.BufferGeometry, si: THREE.BufferAttribute | THRE
     }
     out[i] = best;
   }
-  dominantCache.set(g, out);
+  if (!weights) dominantCache.set(si, weights = new WeakMap());
+  weights.set(sw, { indexVersion, weightVersion, bones: out });
   return out;
 }
 
@@ -183,6 +191,7 @@ function dominantBones(g: THREE.BufferGeometry, si: THREE.BufferAttribute | THRE
  * Calls `visit` with the dominant bone (largest skin weight) and world rest position of skinned vertices of
  * `meshes`, evenly strided so that at most `maxVertices` are visited in total, whose dominant bone `accept`s (default:
  * all; the stride is over every vertex either way). The vector is reused.
+ * Publish in-place changes to either skin attribute with Three's needsUpdate before scanning.
  */
 export function forEachSkinnedVertex(
   meshes: readonly THREE.SkinnedMesh[],
@@ -200,7 +209,7 @@ export function forEachSkinnedVertex(
     if (!si || !sw || !mesh.skeleton) continue;
     mesh.updateMatrixWorld(true);
     const count = g.attributes.position!.count;
-    const dominant = dominantBones(g, si, sw);
+    const dominant = dominantBones(si, sw);
     for (let i = 0; i < count; i += stride) {
       const bone = mesh.skeleton.bones[dominant[i]!];
       // Skinned on the CPU only when wanted (the skinning is most of the cost).
