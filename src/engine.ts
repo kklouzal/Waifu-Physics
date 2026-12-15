@@ -99,16 +99,15 @@ export async function loadPhysicsEngine(options: LoadPhysicsEngineOptions): Prom
   const build = options.prefer ?? (wasmSimdSupported() ? "simd" : "scalar");
   const chosen = build === "simd" ? options.simd : options.scalar;
   const source = typeof chosen === "function" ? chosen() : chosen;
-  // A failed instantiation must not be handed to Emscripten's receive callback (it throws inside the handler and its
-  // module promise never settles): it rejects the load directly, racing the module promise.
+  // Emscripten can throw in receive() for valid WebAssembly with incompatible exports.
+  // Its module promise then stays pending, so forward failures from either stage to the race.
   let rejectLoad: (error: unknown) => void = () => undefined;
   const failed = new Promise<never>((_resolve, reject) => (rejectLoad = reject));
   const created = createBox3DModule({
     instantiateWasm(imports, receive) {
-      instantiate(source, imports).then(
-        (result) => receive(result.instance, result.module),
-        (error: unknown) => rejectLoad(new Error(`waifu-physics: wasm instantiation failed (${build} build): ${error instanceof Error ? error.message : String(error)}`, { cause: error }))
-      );
+      instantiate(source, imports)
+        .then((result) => receive(result.instance, result.module))
+        .catch((error: unknown) => rejectLoad(new Error(`waifu-physics: wasm instantiation failed (${build} build): ${error instanceof Error ? error.message : String(error)}`, { cause: error })));
       return {};
     },
     printErr: (text) => console.warn("[box3d]", text)

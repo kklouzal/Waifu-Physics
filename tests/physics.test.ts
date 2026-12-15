@@ -71,6 +71,17 @@ test("a failed module instantiation rejects the load (it does not hang)", async 
   await assert.rejects(loadPhysicsEngine({ simd: notFound, scalar: notFound, prefer: "scalar" }), /wasm fetch failed \(404/);
 });
 
+test("a valid module with incompatible exports rejects promptly and a fresh load succeeds", { timeout: 5000 }, async () => {
+  const empty = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  assert.ok(WebAssembly.validate(empty));
+  for (const prefer of ["simd", "scalar"] as const) {
+    await assert.rejects(loadPhysicsEngine({ simd: empty, scalar: empty, prefer }), new RegExp(`wasm instantiation failed .*${prefer} build`));
+    const fresh = await loadPhysicsEngine({ simd: () => wasm("box3d.simd.wasm"), scalar: () => wasm("box3d.scalar.wasm"), prefer });
+    fresh.createWorld().dispose();
+    fresh.dispose();
+  }
+});
+
 test("the boundary rejects non-finite values, bad quaternions, bad indices and sizes", async () => {
   const e = await engine();
   const w = e.createWorld();
