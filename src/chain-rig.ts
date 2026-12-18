@@ -156,8 +156,9 @@ export interface ChainRigOptions {
   maxHertz?: number;
   maxDampingRatio?: number;
   /**
-   * Links meet the rig's colliders with the world's soft contact tuning (WorldOptions.softContact) instead of the regular
-   * contact (still used against everything else: the floor, props, a ragdoll). Default false.
+   * Links meet the rig's colliders (and those of any other soft rig or set they meet) with the world's soft contact tuning
+   * (WorldOptions.softContact) instead of the regular contact (still used against everything else: the floor, props, a
+   * ragdoll). Default false.
    */
   softContact?: boolean;
 }

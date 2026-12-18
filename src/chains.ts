@@ -95,7 +95,7 @@ export class ChainSet {
     readonly capacity: number,
     /** Pair joints the set can hold. */
     readonly pairCapacity = 0,
-    /** Its shapes (links and colliders) meet each other with the world's soft contact tuning (WorldOptions.softContact). */
+    /** Its shapes (links and colliders) meet each other, and those of other soft sets, with the world's soft contact tuning (WorldOptions.softContact). */
     readonly softContact = false
   ) {
     const { engine, handle } = world.native();

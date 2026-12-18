@@ -129,9 +129,9 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   A millimetre mount carrying a heavy part (a wing, a bag) would need a spring far above the cap and hang well off its
   pose; links of such joints get the inertia the spring needs at `CHAIN_DRIVE_HEADROOM` (0.8) of the cap, a tiny share
   of what the joint carries.
-- Soft contact (`ChainRigOptions.softContact`, `WorldOptions.softContact`): a rig's links meet its own colliders with
-  the world's soft contact tuning (hertz, damping ratio, push-out speed) instead of the regular contact, which still
-  applies to everything else they touch (the floor, props, a ragdoll). A body collider moved into a link by the
+- Soft contact (`ChainRigOptions.softContact`, `WorldOptions.softContact`): a rig's links meet its own colliders (and
+  those of any other soft rig they meet) with the world's soft contact tuning (hertz, damping ratio, push-out speed)
+  instead of the regular contact, which still applies to everything else they touch (the floor, props, a ragdoll). A body collider moved into a link by the
   animation (a forearm in a skirt panel) then presses it aside gently instead of fighting its stiff joint spring and
   whipping the links below. Box3D itself only distinguishes static from non-static contacts: this is a local
   modification (see Engine notes).
