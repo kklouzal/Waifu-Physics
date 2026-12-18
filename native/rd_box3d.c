@@ -116,13 +116,15 @@ static int bodyOk( const rdWorld* w, int i )
 	return w != NULL && i >= 0 && i < w->bodyCount && w->bodyValid[i];
 }
 
-// subSteps 1..64; constraintHertz <= 0 keeps Box3D's default. Returns the handle, or 0 on invalid input or when
-// Box3D has no free world slot.
+// subSteps 1..64; contactHertz, maxLinearSpeed, constraintHertz <= 0 keep Box3D's defaults. softHertz, softDamping and
+// softSpeed tune the contacts between soft-contact shapes (chain sets created with softContact: third_party/box3d-patches);
+// each <= 0 takes the regular contact's value. Returns the handle, or 0 on invalid input or when Box3D has no free world slot.
 EMSCRIPTEN_KEEPALIVE rdWorld* rd_world_create( float gx, float gy, float gz, int subSteps, float contactHertz, float maxLinearSpeed,
-											   float constraintHertz, float constraintDamping, int enableSleep )
+											   float constraintHertz, float constraintDamping, int enableSleep, float softHertz,
+											   float softDamping, float softSpeed )
 {
-	const float values[7] = { gx, gy, gz, contactHertz, maxLinearSpeed, constraintHertz, constraintDamping };
-	if ( !allFinite( values, 7 ) || subSteps < 1 || subSteps > 64 )
+	const float values[10] = { gx, gy, gz, contactHertz, maxLinearSpeed, constraintHertz, constraintDamping, softHertz, softDamping, softSpeed };
+	if ( !allFinite( values, 10 ) || subSteps < 1 || subSteps > 64 )
 		return NULL;
 	rdWorld* w = calloc( 1, sizeof( rdWorld ) );
 	if ( w == NULL )
@@ -133,6 +135,9 @@ EMSCRIPTEN_KEEPALIVE rdWorld* rd_world_create( float gx, float gy, float gz, int
 		def.contactHertz = contactHertz;
 	if ( maxLinearSpeed > 0.0f )
 		def.maximumLinearSpeed = maxLinearSpeed;
+	def.softContactHertz = softHertz > 0.0f ? softHertz : def.contactHertz;
+	def.softContactDampingRatio = softDamping > 0.0f ? softDamping : def.contactDampingRatio;
+	def.softContactSpeed = softSpeed > 0.0f ? softSpeed : def.contactSpeed;
 	def.enableSleep = enableSleep != 0;
 	def.workerCount = 1;
 	w->id = b3CreateWorld( &def );
@@ -1495,6 +1500,8 @@ typedef struct rdChains
 	// (links) collider slots it met at build already overlapping (rest contact): left to the soft contact.
 	uint64_t* softSlots;
 	int slotCount;
+	// Its shapes (links and colliders) enable soft contact: they meet each other with the world's soft contact tuning.
+	bool softContact;
 } rdChains;
 
 static bool chainRoundShape( b3ShapeId shape, b3Vec3* a, b3Vec3* b, float* radius );
@@ -1626,9 +1633,9 @@ static int chainOk( const rdChains* c, int first, int count )
 	return c != NULL && first >= 0 && count >= 0 && first + count <= c->count;
 }
 
-// Creates an empty chain set in world w with room for `capacity` bodies and `pairCapacity` pair joints.
-// Returns 0 on invalid input or allocation failure.
-EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int pairCapacity )
+// Creates an empty chain set in world w with room for `capacity` bodies and `pairCapacity` pair joints; with softContact != 0
+// its shapes enable soft contact (rd_world_create softHertz). Returns 0 on invalid input or allocation failure.
+EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int pairCapacity, int softContact )
 {
 	if ( w == NULL || capacity < 1 || capacity > 4096 || pairCapacity < 0 || pairCapacity > 4096 )
 		return NULL;
@@ -1638,6 +1645,7 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 	c->world = w;
 	c->capacity = capacity;
 	c->pairCapacity = pairCapacity;
+	c->softContact = softContact != 0;
 	c->bodies = calloc( (size_t)capacity, sizeof( b3BodyId ) );
 	c->isLink = calloc( (size_t)capacity, 1 );
 	c->parent = calloc( (size_t)capacity, sizeof( int ) );
@@ -1706,10 +1714,12 @@ EMSCRIPTEN_KEEPALIVE void rd_chains_destroy( rdChains* c, int destroyBodies )
 	free( c );
 }
 
-// A capsule shape on body id; `ref` (links) marks it as a chain link for the anchored-contact rule.
-static b3ShapeId chainShape( b3BodyId id, const float* cap, float radius, float density, float friction, uint32_t category, uint32_t mask, rdChainRef* ref )
+// A capsule shape of set c on body id; `ref` (links) marks it as a chain link for the anchored-contact rule.
+static b3ShapeId chainShape( const rdChains* c, b3BodyId id, const float* cap, float radius, float density, float friction, uint32_t category,
+							 uint32_t mask, rdChainRef* ref )
 {
 	b3ShapeDef sd = b3DefaultShapeDef();
+	sd.enableSoftContact = c->softContact;
 	sd.density = density;
 	sd.baseMaterial.friction = friction;
 	sd.filter.categoryBits = category;
@@ -1749,7 +1759,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_driver( rdChains* c, uint32_t category, u
 	c->slot[i] = -1;
 	if ( radius > 0.0f )
 	{
-		c->shapes[i] = chainShape( id, io + 7, radius, 1.0f, friction, category, mask, NULL );
+		c->shapes[i] = chainShape( c, id, io + 7, radius, 1.0f, friction, category, mask, NULL );
 		if ( c->slotCount < 64 )
 			c->slot[i] = c->slotCount++;
 	}
@@ -1807,7 +1817,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 	b3BodyId id = b3CreateBody( c->world->id, &bd );
 	int i = c->count;
 	c->refs[i] = ( rdChainRef ){ c, i };
-	c->shapes[i] = chainShape( id, io + 7, radius, density, friction, category, mask, &c->refs[i] );
+	c->shapes[i] = chainShape( c, id, io + 7, radius, density, friction, category, mask, &c->refs[i] );
 	c->slot[i] = -1;
 	c->ignoreSlots[i] = 0;
 	c->softSlots[i] = 0;

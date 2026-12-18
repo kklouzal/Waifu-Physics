@@ -155,6 +155,11 @@ export interface ChainRigOptions {
   /** Caps on the engine drive (stability with few substeps): spring hertz and damping ratio. Default none. */
   maxHertz?: number;
   maxDampingRatio?: number;
+  /**
+   * Links meet the rig's colliders with the world's soft contact tuning (WorldOptions.softContact) instead of the regular
+   * contact (still used against everything else: the floor, props, a ragdoll). Default false.
+   */
+  softContact?: boolean;
 }
 
 export interface ChainMetrics {
@@ -457,7 +462,7 @@ export class ChainRig {
     for (const c of colliders) this.drivers.push({ bone: c.bone, c1: c.c1, c2: c.c2, radius: c.radius, category: c.category });
     const linkCount = chains.reduce((n, c) => n + c.bones.length, 0);
     const ignores = chains.reduce((n, c) => n + c.links.reduce((m, l) => m + (l.ignore?.length ?? 0) + (l.ignoreColliders?.length ?? 0), 0), 0);
-    this.set = new ChainSet(world, this.drivers.length + linkCount, pairs.length + ignores);
+    this.set = new ChainSet(world, this.drivers.length + linkCount, pairs.length + ignores, options.softContact ?? false);
     const frame = new Float32Array(FRAME_FLOATS);
     try {
       this.drivers.forEach((d, i) => {

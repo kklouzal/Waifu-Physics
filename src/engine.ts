@@ -115,7 +115,8 @@ export async function loadPhysicsEngine(options: LoadPhysicsEngineOptions): Prom
   const module = await Promise.race([created, failed]);
   // Minified exports are positional. Reject a stale binary before the
   // first allocation can dispatch through a mismatched loader.
-  if (typeof module._malloc !== "function" || typeof module._rd_spherical_parent !== "function" || typeof module._rd_revolute_parent !== "function") {
+  // rd_world_create took 9 parameters before the soft contact tuning (an older binary would drop it silently).
+  if (typeof module._malloc !== "function" || typeof module._rd_spherical_parent !== "function" || typeof module._rd_revolute_parent !== "function" || module._rd_world_create?.length !== 12) {
     throw new Error("waifu-physics: WASM binary does not match the loader");
   }
   return new PhysicsEngine(module, build, performance.now() - started);
@@ -152,7 +153,8 @@ export class PhysicsEngine {
     if (this.disposed) throw new Error("waifu-physics: engine disposed");
     const g = options.gravity ?? [0, -9.81, 0];
     const subSteps = options.subSteps ?? 16;
-    const handle = this.call("rd_world_create", g[0], g[1], g[2], subSteps, options.contactHertz ?? 0, options.maxLinearSpeed ?? 0, options.constraintHertz ?? 0, options.constraintDamping ?? 0, options.enableSleep ? 1 : 0);
+    const soft = options.softContact;
+    const handle = this.call("rd_world_create", g[0], g[1], g[2], subSteps, options.contactHertz ?? 0, options.maxLinearSpeed ?? 0, options.constraintHertz ?? 0, options.constraintDamping ?? 0, options.enableSleep ? 1 : 0, soft?.hertz ?? 0, soft?.dampingRatio ?? 0, soft?.pushSpeed ?? 0);
     // 0: invalid options, or Box3D's world table is full (worlds that were never disposed).
     if (!handle) throw new PhysicsInputError("createWorld", -5);
     const world = new PhysicsWorld(this, handle, () => this.worlds.delete(world));
@@ -235,6 +237,12 @@ export interface WorldOptions {
   subSteps?: number;
   /** Contact stiffness (Hz); 0 keeps Box3D's default. */
   contactHertz?: number;
+  /**
+   * Contacts between soft-contact shapes (a chain set's links and colliders, ChainRigOptions.softContact; a local Box3D
+   * modification, see THIRD_PARTY_NOTICES.md): their own stiffness (Hz), damping ratio and push-out speed (m/s) instead
+   * of the regular contact's. Each 0 or absent takes the regular contact's value (Box3D: 30 Hz, ratio 10, 3 m/s).
+   */
+  softContact?: { hertz?: number; dampingRatio?: number; pushSpeed?: number };
   maxLinearSpeed?: number;
   /** Joint constraint stiffness (Hz); Box3D clamps it at a quarter of the substep rate. 0: Box3D's default. */
   constraintHertz?: number;

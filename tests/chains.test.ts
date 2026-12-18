@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import * as THREE from "three";
-import { CHAIN_MASS_RATIO, ChainRig, ChainSet, loadPhysicsEngine, worldProfile, PhysicsInputError, type ChainDef, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld } from "../src/index.js";
+import { CHAIN_MASS_RATIO, ChainRig, ChainSet, loadPhysicsEngine, worldProfile, PhysicsInputError, type ChainDef, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld, type WorldOptions } from "../src/index.js";
 
 const wasm = (name: string) => readFile(new URL(`../wasm/${name}`, import.meta.url));
 let enginePromise: Promise<PhysicsEngine> | null = null;
@@ -712,4 +712,75 @@ test("a rig simulated away from where she is drawn (shift): a figure drawn under
   // Sensitive: followed where she is drawn, the chain is put inside the floor and thrown out of it.
   const followed = run(0.9, false);
   assert.ok(followed.worst > 0.1, `without the shift the floor disturbs the chain (worst ${followed.worst} rad)`);
+});
+
+/**
+ * A link (no gravity, on its spring) pressed by `colliders` coincident capsule colliders of its set that move into it, in a
+ * world with `options`; with `floor`, a static floor under it and a prop box dropped onto the floor against it. Returns the
+ * link's and the prop's states after every step.
+ */
+function softContactRun(e: PhysicsEngine, options: WorldOptions, softContact: boolean, colliders: number, floor = false): Float32Array {
+  const w = e.createWorld({ subSteps: 8, maxLinearSpeed: 40, constraintHertz: 120, constraintDamping: 2, ...options });
+  const identity = [0, 0, 0, 0, 0, 0, 1];
+  const set = new ChainSet(w, 2 + colliders, 0, softContact);
+  const anchor = set.addDriver([0, 1, 0, 0, 0, 0, 1], null, { category: 0, mask: 0 });
+  const first = set.count;
+  const frames = new Float32Array(Math.max(1, colliders) * 7);
+  const place = (x: number) => {
+    for (let k = 0; k < colliders; k++) frames.set([x, 0.9, 0, 0, 0, 0, 1], k * 7);
+  };
+  place(0.06);
+  for (let k = 0; k < colliders; k++) set.addDriver(frames.subarray(k * 7, k * 7 + 7), { c1: [0, 0, -0.05], c2: [0, 0, 0.05], radius: 0.03 }, { category: 16, mask: 8 });
+  const link = set.addLink({ parent: anchor, frame: [0, 1, 0, 0, 0, 0, 1], c1: [0, 0, 0], c2: [0, -0.2, 0], radius: 0.02, density: 200, friction: 0.3, linearDamping: 0, angularDamping: 0, gravityScale: floor ? 1 : 0, frameA: identity, frameB: identity, cone: 1.5, twistLo: -0.2, twistHi: 0.2, hertz: 8, dampingRatio: 0.5, force: null, sleepThreshold: 0, category: 8, mask: 1 | 4 | 16 });
+  let prop = -1;
+  if (floor) {
+    w.addStaticBox([0, 0.7, 0, 0, 0, 0, 1], [1, 0.05, 1], 0.8);
+    prop = w.addBody([0.05, 0.85, 0, 0, 0, 0, 1], { type: "dynamic", angularDamping: 0.05 });
+    w.addShape(prop, { kind: "box", half: [0.03, 0.03, 0.03] }, { density: 500, friction: 0.6 }, { category: 4, mask: 1 | 4 | 8 });
+  }
+  const steps = 60;
+  const trace = new Float32Array(steps * 26);
+  for (let i = 0; i < steps; i++) {
+    if (colliders > 0) {
+      place(Math.max(0, 0.06 - i * 0.002));
+      set.track(first, colliders, frames, DT);
+    }
+    w.step(DT);
+    set.read(link, 1, trace.subarray(i * 26, i * 26 + 13));
+    if (prop >= 0) w.read(prop, 1, trace.subarray(i * 26 + 13, i * 26 + 26));
+  }
+  set.dispose();
+  w.dispose();
+  return trace;
+}
+
+test("soft contact: a soft set's links meet its colliders with the world's soft tuning, exactly as a world-wide tuning would (wide and overflow solvers); other contacts are unchanged", async () => {
+  for (const prefer of ["simd", "scalar"] as const) {
+    const e = await loadPhysicsEngine({ simd: () => wasm("box3d.simd.wasm"), scalar: () => wasm("box3d.scalar.wasm"), prefer });
+    // 1 collider: a coloured (wide) constraint. 30 coincident ones on one link: more than the graph colours one dynamic
+    // body can take (23), so some contacts are solved by the overflow solver.
+    for (const n of [1, 30]) {
+      const soft = softContactRun(e, { softContact: { hertz: 4 } }, true, n);
+      const worldWide = softContactRun(e, { contactHertz: 4 }, false, n);
+      assert.deepEqual(soft, worldWide, `${prefer}, ${n} colliders: soft class at 4 Hz = world-wide 4 Hz`);
+      const regular = softContactRun(e, {}, false, n);
+      assert.deepEqual(softContactRun(e, { softContact: { hertz: 4 } }, false, n), regular, `${prefer}, ${n}: a set without softContact keeps the regular contact`);
+      assert.deepEqual(softContactRun(e, {}, true, n), regular, `${prefer}, ${n}: soft tuning defaults to the regular one`);
+      // Softer: the link stays deeper inside the colliders while they press it (x of its tip, pushed toward -x).
+      const x = (t: Float32Array, i: number) => {
+        const o = i * 26;
+        return t[o]! - 0.4 * (t[o + 3]! * t[o + 4]! - t[o + 6]! * t[o + 5]!);
+      };
+      assert.ok(x(soft, 30) > x(regular, 30) + 0.005, `${prefer}, ${n}: soft ${x(soft, 30)} vs regular ${x(regular, 30)}`);
+      // Push-out speed and damping ratio are the soft class's own.
+      const slow = softContactRun(e, { softContact: { hertz: 4, pushSpeed: 0.002 } }, true, n);
+      assert.ok(x(slow, 59) > x(soft, 59) + 0.002, `${prefer}, ${n}: push-out speed ${x(slow, 59)} vs ${x(soft, 59)}`);
+      assert.notDeepEqual(softContactRun(e, { softContact: { hertz: 4, dampingRatio: 1 } }, true, n), soft, `${prefer}, ${n}: damping ratio`);
+    }
+    // The floor and a prop are not soft shapes: the link's contacts with them, and theirs, are the regular ones.
+    const plain = softContactRun(e, {}, false, 0, true);
+    assert.deepEqual(softContactRun(e, { softContact: { hertz: 4 } }, true, 0, true), plain, `${prefer}: floor and prop contacts unchanged`);
+    assert.ok(plain[59 * 26 + 14]! > 0.75 + 0.03 - 0.002, `${prefer}: the prop rests on the floor (y ${plain[59 * 26 + 14]})`);
+    e.dispose();
+  }
 });

@@ -129,6 +129,12 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   A millimetre mount carrying a heavy part (a wing, a bag) would need a spring far above the cap and hang well off its
   pose; links of such joints get the inertia the spring needs at `CHAIN_DRIVE_HEADROOM` (0.8) of the cap, a tiny share
   of what the joint carries.
+- Soft contact (`ChainRigOptions.softContact`, `WorldOptions.softContact`): a rig's links meet its own colliders with
+  the world's soft contact tuning (hertz, damping ratio, push-out speed) instead of the regular contact, which still
+  applies to everything else they touch (the floor, props, a ragdoll). A body collider moved into a link by the
+  animation (a forearm in a skirt panel) then presses it aside gently instead of fighting its stiff joint spring and
+  whipping the links below. Box3D itself only distinguishes static from non-static contacts: this is a local
+  modification (see Engine notes).
 - Resting contacts: Box3D contacts are soft (the world's contact hertz) and the joint springs are stiff, so a spring
   pressing a link onto a collider of its set settled millimetres to centimetres inside it. After each step
   (`ChainSet.project`, called by `postStep`) a link overlapping a collider it meets is turned about its joint anchor
@@ -160,6 +166,14 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   Upright postures retain the calibrated front and side projections. From 60 to 90 degrees away
   from straight down, the measurement blends into the forward and lateral components of the
   swing itself so that a horizontal forward thigh does not register a sudden sideways turn.
+
+- Box3D is built with one local modification (`third_party/box3d-patches/soft-contact.patch`, applied by
+  `scripts/build-wasm.sh` to a copy of the submodule's sources): a soft contact class. Contacts between two
+  shapes that both enable soft contact (a chain set's links and colliders, `ChainRigOptions.softContact`) use the
+  world's soft contact tuning (`WorldOptions.softContact`) in both contact solvers (coloured and overflow) instead
+  of the regular or static softness. Without soft shapes, simulations are bit-identical to unmodified Box3D (the
+  soft-class blends select the regular values). Box3D snapshot and recording formats carry the new world scalars
+  and shape flag and are marked as local formats (versions with the high bit set); neither is used by this library.
 
 ## WASM boundary
 
@@ -195,8 +209,9 @@ how invalid input is diagnosed. Build flags: `-O3 -ffp-contract=off` (upstream's
 `-msimd128` for the SIMD module, `-DBOX3D_DISABLE_SIMD` for the scalar one. Reruns are bit-identical, and the
 SIMD and scalar modules produce identical simulations (tested).
 
-Box3D is pinned as a git submodule (`third_party/box3d`). After an upgrade, rebuild and rerun the tests and
-the application's scenario suite; the upstream API is still 0.x.
+Box3D is pinned as a git submodule (`third_party/box3d`), kept unmodified: the build applies the patches in
+`third_party/box3d-patches` to a copy. After an upgrade, refresh the patches against the new sources, rebuild and
+rerun the tests and the application's scenario suite; the upstream API is still 0.x.
 
 ## Licence
 

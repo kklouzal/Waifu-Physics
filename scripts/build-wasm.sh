@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the Box3D WASM modules (SIMD and scalar) from the pinned submodule and native/rd_box3d.c, then
+# Builds the Box3D WASM modules (SIMD and scalar) from the pinned submodule with the local patches in
+# third_party/box3d-patches (applied to a copy; the submodule stays pristine) and native/rd_box3d.c, then
 # writes wasm/SHA256SUMS. Requires Emscripten (emcc) at the pinned version on PATH, or EMSDK set to an
 # emsdk checkout. Output is deterministic for a given emcc version and sources.
 set -euo pipefail
@@ -16,6 +17,14 @@ B3="$ROOT/third_party/box3d"
 [ -f "$B3/include/box3d/box3d.h" ] || { echo "Box3D submodule missing: git submodule update --init" >&2; exit 1; }
 OUT="$ROOT/wasm"
 mkdir -p "$OUT"
+TMP="$(mktemp -d)"
+trap 'rm -r -- "$TMP"' EXIT
+SRC="$TMP/box3d"
+mkdir -p "$SRC"
+cp -r "$B3/include" "$B3/src" "$SRC/"
+for p in "$ROOT"/third_party/box3d-patches/*.patch; do
+  patch -s -p1 -d "$SRC" --no-backup-if-mismatch < "$p" || { echo "patch failed: $p" >&2; exit 1; }
+done
 EXPORTS="_malloc,_free,_rd_world_create,_rd_world_destroy,_rd_add_static_box,_rd_add_capsule,_rd_destroy_body,_rd_body_mass,\
 _rd_add_spherical,_rd_add_revolute,_rd_disable_collision,_rd_drive,_rd_set_kinematic,_rd_set_bodies,_rd_track,\
 _rd_read,_rd_clamp_speeds,_rd_step,_rd_awake_body_count,_rd_grab,_rd_grab_move,_rd_grab_tune,_rd_grab_force,\
@@ -26,16 +35,14 @@ _rd_sphere_query,\
 _rd_chains_create,_rd_chains_io,_rd_chains_destroy,_rd_chains_add_driver,_rd_chains_add_link,_rd_chains_add_pair,_rd_chains_ignore,_rd_chains_ignore_own,\
 _rd_chains_tune,_rd_chains_track,_rd_chains_set,_rd_chains_read,_rd_chains_read_local,_rd_chains_masses,_rd_chains_project,_rd_chains_soft_own,_rd_world_profile,_rd_spherical_parent,_rd_revolute_parent"
 # -ffp-contract=off: upstream's determinism flag. gnu17: Box3D uses nanosleep (CMake's default C extensions).
-COMMON=(-O3 -std=gnu17 -ffp-contract=off -DNDEBUG -I"$B3/include" -I"$B3/src" -ffile-prefix-map="$ROOT=."
+COMMON=(-O3 -std=gnu17 -ffp-contract=off -DNDEBUG -I"$SRC/include" -I"$SRC/src" -ffile-prefix-map="$SRC=./third_party/box3d" -ffile-prefix-map="$ROOT=."
   -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=16MB
   -sEXPORTED_FUNCTIONS="$EXPORTS" -sEXPORTED_RUNTIME_METHODS=HEAPF32 -sFILESYSTEM=0 -sASSERTIONS=0)
 # One loader (box3d.mjs) serves both modules: they share imports and exports, and the loader is given the
 # chosen module's bytes (instantiateWasm), so its default file name is never used. Checked below.
-TMP="$(mktemp -d)"
-trap 'rm -r -- "$TMP"' EXIT
 build() { # name, extra flags...
   local name="$1"; shift
-  emcc "${COMMON[@]}" "$@" "$B3"/src/*.c "$ROOT/native/rd_box3d.c" -o "$TMP/$name.mjs"
+  emcc "${COMMON[@]}" "$@" "$SRC"/src/*.c "$ROOT/native/rd_box3d.c" -o "$TMP/$name.mjs"
 }
 build box3d.simd -msimd128 -msse2
 build box3d.scalar -DBOX3D_DISABLE_SIMD
@@ -45,7 +52,7 @@ cp "$TMP/box3d.simd.wasm" "$OUT/box3d.simd.wasm"
 cp "$TMP/box3d.scalar.wasm" "$OUT/box3d.scalar.wasm"
 if [ "${DEBUG:-0}" = 1 ]; then
   # Assertion build (input checks on) for diagnosing invalid input; not committed.
-  emcc -O1 -g -std=gnu17 -ffp-contract=off -DB3_ENABLE_ASSERT -I"$B3/include" -I"$B3/src" -msimd128 -msse2 "$B3"/src/*.c "$ROOT/native/rd_box3d.c" \
+  emcc -O1 -g -std=gnu17 -ffp-contract=off -DB3_ENABLE_ASSERT -I"$SRC/include" -I"$SRC/src" -msimd128 -msse2 "$SRC"/src/*.c "$ROOT/native/rd_box3d.c" \
     -o "$OUT/box3d.debug.mjs" -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,node -sALLOW_MEMORY_GROWTH=1 \
     -sEXPORTED_FUNCTIONS="$EXPORTS" -sEXPORTED_RUNTIME_METHODS=HEAPF32 -sFILESYSTEM=0 -sASSERTIONS=2
 fi

@@ -1,7 +1,9 @@
 # Third-party notices
 
 The WASM modules in `wasm/` are compiled from Box3D (https://github.com/erincatto/box3d, commit
-c49bcc63, the `third_party/box3d` submodule), which is distributed under the following licence:
+c49bcc63, the `third_party/box3d` submodule) with one local modification, a soft contact class
+(`third_party/box3d-patches/soft-contact.patch`, applied at build time; described in the patch header and
+README.md, "Engine notes"). Box3D is distributed under the following licence:
 
 ```
 MIT License

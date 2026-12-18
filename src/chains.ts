@@ -94,11 +94,13 @@ export class ChainSet {
     /** Bodies (drivers and links) the set can hold. */
     readonly capacity: number,
     /** Pair joints the set can hold. */
-    readonly pairCapacity = 0
+    readonly pairCapacity = 0,
+    /** Its shapes (links and colliders) meet each other with the world's soft contact tuning (WorldOptions.softContact). */
+    readonly softContact = false
   ) {
     const { engine, handle } = world.native();
     this.engine = engine;
-    const set = engine.call("rd_chains_create", handle, capacity, pairCapacity);
+    const set = engine.call("rd_chains_create", handle, capacity, pairCapacity, softContact ? 1 : 0);
     if (!set) throw new PhysicsInputError("chains create", -5);
     this.handle = set;
     this.io = engine.call("rd_chains_io", set);

@@ -1,0 +1,340 @@
+Local modification of Box3D (commit c49bcc63), applied by scripts/build-wasm.sh to a copy of the submodule's sources.
+
+Soft contact class: contacts between two shapes that both set b3ShapeDef::enableSoftContact use their own world
+tuning (b3WorldDef::softContactHertz, softContactDampingRatio, softContactSpeed; defaults equal to the regular
+contact tuning) instead of the regular contact softness or the static one. Upstream only distinguishes static from
+non-static contacts (contact_solver.c, contact_solver_wide.inl). Used for secondary-motion chain links against the
+kinematic body colliders of their own set, which may be softer than props, ragdolls and the floor.
+
+Touches: the shape def/flag and contact flag (types.h, shape.h/.c, contact.h/.c), the world def and step context
+(types.c, physics_world.h/.c, solver.h), the push phase of both contact solvers (contact_solver.c overflow,
+contact_solver_wide.inl: one lane mask per wide constraint, set in prepare), and the snapshot and recording formats
+(the new world scalars and shape def field; both versions marked with the high bit as local formats).
+
+diff -ru a/include/box3d/types.h b/include/box3d/types.h
+--- a/include/box3d/types.h
++++ b/include/box3d/types.h
+@@ -237,6 +237,13 @@
+ 	/// increasing the hertz and/or decreasing the damping ratio.
+ 	float contactSpeed;
+ 
++	/// Contact stiffness, bounciness and push-out speed of soft contacts: those between two shapes that both
++	/// enable soft contact (b3ShapeDef::enableSoftContact), static or not. Same units as contactHertz,
++	/// contactDampingRatio and contactSpeed. Defaults to the same values as those. (Local modification.)
++	float softContactHertz;
++	float softContactDampingRatio;
++	float softContactSpeed;
++
+ 	/// Maximum linear speed. Usually meters per second.
+ 	float maximumLinearSpeed;
+ 
+@@ -579,6 +586,10 @@
+ 	///	and must be carefully handled due to multithreading. Ignored for sensors.
+ 	bool enablePreSolveEvents;
+ 
++	/// Contacts between two shapes that both enable this use the world's soft contact tuning
++	/// (b3WorldDef::softContactHertz) instead of the regular one. (Local modification.)
++	bool enableSoftContact;
++
+ 	/// When shapes are created they will scan the environment for collision the next time step.
+ 	/// This can significantly slow down static body creation when there are many static shapes.
+ 	/// This is flag is ignored for dynamic and kinematic shapes which always invoke contact
+diff -ru a/src/contact.c b/src/contact.c
+--- a/src/contact.c
++++ b/src/contact.c
+@@ -305,6 +305,11 @@
+ 		contact->flags |= b3_contactStaticFlag;
+ 	}
+ 
++	if ( ( shapeA->flags & b3_enableSoftContact ) && ( shapeB->flags & b3_enableSoftContact ) )
++	{
++		contact->flags |= b3_contactSoftFlag;
++	}
++
+ 	B3_ASSERT( shapeA->sensorIndex == B3_NULL_INDEX && shapeB->sensorIndex == B3_NULL_INDEX );
+ 
+ 	if ( ( shapeA->flags & b3_enableContactEvents ) || ( shapeB->flags & b3_enableContactEvents ) )
+diff -ru a/src/contact.h b/src/contact.h
+--- a/src/contact.h
++++ b/src/contact.h
+@@ -43,6 +43,9 @@
+ 
+ 	b3_contactRecycleFlag = 0x00000010,
+ 
++	// Both shapes enable soft contact: the world's soft contact tuning applies
++	b3_contactSoftFlag = 0x00000020,
++
+ 	// Set when the shapes are touching
+ 	b3_simTouchingFlag = 0x00010000,
+ 
+diff -ru a/src/contact_solver.c b/src/contact_solver.c
+--- a/src/contact_solver.c
++++ b/src/contact_solver.c
+@@ -118,8 +118,15 @@
+ 		contactConstraint->invIB = iB;
+ 		contactConstraint->invMassB = mB;
+ 		contactConstraint->rollingMass = b3InvertMatrix( b3AddMM( iA, iB ) );
+-		contactConstraint->softness =
+-			( contact->flags & b3_contactStaticFlag ) != 0 ? context->staticSoftness : context->contactSoftness;
++		if ( ( contact->flags & b3_contactSoftFlag ) != 0 )
++		{
++			contactConstraint->softness = context->softContactSoftness;
++		}
++		else
++		{
++			contactConstraint->softness =
++				( contact->flags & b3_contactStaticFlag ) != 0 ? context->staticSoftness : context->contactSoftness;
++		}
+ 		contactConstraint->friction = contact->friction;
+ 		contactConstraint->restitution = contact->restitution;
+ 		contactConstraint->rollingResistance = contact->rollingResistance;
+@@ -407,6 +414,7 @@
+ 
+ 		b3Vec3 dp = b3Sub( stateB->deltaPosition, stateA->deltaPosition );
+ 		b3Softness softness = contactConstraint->softness;
++		float pushSpeed = ( contactConstraint->contact->flags & b3_contactSoftFlag ) != 0 ? context->world->softContactSpeed : contactSpeed;
+ 
+ 		for ( int j = 0; j < manifoldCount; ++j )
+ 		{
+@@ -441,7 +449,7 @@
+ 				else
+ 				{
+ 					// overlap bias is negative
+-					velocityBias = b3MaxFloat( softness.massScale * softness.biasRate * s, -contactSpeed );
++					velocityBias = b3MaxFloat( softness.massScale * softness.biasRate * s, -pushSpeed );
+ 					massScale = softness.massScale;
+ 					impulseScale = softness.impulseScale;
+ 				}
+diff -ru a/src/contact_solver_wide.inl b/src/contact_solver_wide.inl
+--- a/src/contact_solver_wide.inl
++++ b/src/contact_solver_wide.inl
+@@ -172,6 +172,9 @@
+ 	b3FloatW rollingResistance;
+ 	b3FloatW restitution;
+ 
++	// Lanes whose contact uses the world's soft contact tuning (all bits set), see b3_contactSoftFlag
++	b3FloatW softMask;
++
+ 	int manifoldCount;
+ } b3ContactConstraintWide;
+ 
+@@ -613,6 +616,7 @@
+ 	const b3BodySim* simLanesA[B3_SIMD_WIDTH];
+ 	const b3BodySim* simLanesB[B3_SIMD_WIDTH];
+ 	int manifoldCounts[B3_SIMD_WIDTH];
++	int softLanes[B3_SIMD_WIDTH];
+ 	int hitEventLanes = 0;
+ 	float separationFloors[B3_SIMD_WIDTH];
+ 	int maxManifoldCount = 0;
+@@ -641,6 +645,7 @@
+ 			c->indexA[lane] = indexA + 1;
+ 			c->indexB[lane] = indexB + 1;
+ 			manifoldCounts[lane] = contact->manifoldCount;
++			softLanes[lane] = ( contact->flags & b3_contactSoftFlag ) != 0 ? 1 : 0;
+ 
+ 			if ( contact->flags & b3_simRecycled )
+ 			{
+@@ -685,6 +690,7 @@
+ 			c->indexA[lane] = 0;
+ 			c->indexB[lane] = 0;
+ 			manifoldCounts[lane] = 0;
++			softLanes[lane] = 0;
+ 
+ 			contactLanes[lane] = &b3_zeroContact;
+ 			simLanesA[lane] = &b3_zeroBodySim;
+@@ -734,6 +740,7 @@
+ 	B3_VALIDATE( maxManifoldCount == manifoldCount );
+ 	B3_UNUSED( maxManifoldCount );
+ 	c->manifoldCount = manifoldCount;
++	c->softMask = b3GreaterThanW( b3IntsToFloatW( softLanes ), zeroW );
+ 
+ 	b3FloatW mA, mB;
+ 	B3_GATHER_LANES( mA, simLanesA, invMass );
+@@ -1258,6 +1265,10 @@
+ 	b3FloatW staticBiasRate = b3SplatW( context->staticSoftness.massScale * context->staticSoftness.biasRate );
+ 	b3FloatW staticMassScale = b3SplatW( context->staticSoftness.massScale );
+ 	b3FloatW staticImpulseScale = b3SplatW( context->staticSoftness.impulseScale );
++	b3FloatW softBiasRate = b3SplatW( context->softContactSoftness.massScale * context->softContactSoftness.biasRate );
++	b3FloatW softMassScale = b3SplatW( context->softContactSoftness.massScale );
++	b3FloatW softImpulseScale = b3SplatW( context->softContactSoftness.impulseScale );
++	b3FloatW softContactSpeed = b3SplatW( -context->world->softContactSpeed );
+ 
+ 	b3ContactConstraintWide* c = b3GetConstraintW( base, manifoldStarts, block.startIndex, fixedManifoldCount );
+ 	for ( int i = 0; i < block.count; ++i )
+@@ -1270,6 +1281,10 @@
+ 		b3FloatW biasRate = b3BlendW( dynamicBiasRate, staticBiasRate, softMask );
+ 		b3FloatW massScale = b3BlendW( dynamicMassScale, staticMassScale, softMask );
+ 		b3FloatW impulseScale = b3BlendW( dynamicImpulseScale, staticImpulseScale, softMask );
++		biasRate = b3BlendW( biasRate, softBiasRate, c->softMask );
++		massScale = b3BlendW( massScale, softMassScale, c->softMask );
++		impulseScale = b3BlendW( impulseScale, softImpulseScale, c->softMask );
++		b3FloatW pushSpeed = b3BlendW( contactSpeed, softContactSpeed, c->softMask );
+ 
+ 		b3Vec3W dp = b3SubVW( bB.dp, bA.dp );
+ 		b3FloatW invMass = b3AddW( c->invMassA, c->invMassB );
+@@ -1306,7 +1321,7 @@
+ 				b3FloatW specBias = b3MulW( s, inv_h );
+ 
+ 				// Overlap bias - negative
+-				b3FloatW overlapBias = b3MaxW( b3MulW( biasRate, s ), contactSpeed );
++				b3FloatW overlapBias = b3MaxW( b3MulW( biasRate, s ), pushSpeed );
+ 				b3FloatW velocityBias = b3BlendW( overlapBias, specBias, separated );
+ 
+ 				b3FloatW pointMassScale = b3BlendW( massScale, oneW, separated );
+diff -ru a/src/physics_world.c b/src/physics_world.c
+--- a/src/physics_world.c
++++ b/src/physics_world.c
+@@ -217,6 +217,9 @@
+ 	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->contactHertz ), (b3WorldId){ 0 } );
+ 	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->contactDampingRatio ), (b3WorldId){ 0 } );
+ 	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->contactSpeed ), (b3WorldId){ 0 } );
++	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->softContactHertz ), (b3WorldId){ 0 } );
++	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->softContactDampingRatio ), (b3WorldId){ 0 } );
++	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->softContactSpeed ), (b3WorldId){ 0 } );
+ 	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->maximumLinearSpeed ) && def->maximumLinearSpeed > 0.0f, (b3WorldId){ 0 } );
+ 	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->isotropicInertiaTolerance ), (b3WorldId){ 0 } );
+ 
+@@ -346,6 +349,9 @@
+ 	world->contactSpeed = def->contactSpeed;
+ 	world->contactHertz = def->contactHertz;
+ 	world->contactDampingRatio = def->contactDampingRatio;
++	world->softContactSpeed = b3ClampFloat( def->softContactSpeed, 0.0f, FLT_MAX );
++	world->softContactHertz = b3ClampFloat( def->softContactHertz, 0.0f, FLT_MAX );
++	world->softContactDampingRatio = b3ClampFloat( def->softContactDampingRatio, 0.0f, FLT_MAX );
+ 	world->contactRecycleDistance = B3_CONTACT_RECYCLE_DISTANCE;
+ 
+ 	if ( def->frictionCallback == NULL )
+@@ -1131,6 +1137,8 @@
+ 	float contactHertz = b3MinFloat( world->contactHertz, 0.125f * context->inv_h );
+ 	context->contactSoftness = b3MakeSoft( contactHertz, world->contactDampingRatio, context->h );
+ 	context->staticSoftness = b3MakeSoft( 2.0f * contactHertz, 0.5f * world->contactDampingRatio, context->h );
++	float softContactHertz = b3MinFloat( world->softContactHertz, 0.125f * context->inv_h );
++	context->softContactSoftness = b3MakeSoft( softContactHertz, world->softContactDampingRatio, context->h );
+ 
+ 	context->maxLinearVelocity = world->maxLinearSpeed;
+ 	context->enableWarmStarting = world->enableWarmStarting;
+diff -ru a/src/physics_world.h b/src/physics_world.h
+--- a/src/physics_world.h
++++ b/src/physics_world.h
+@@ -244,6 +244,9 @@
+ 	float contactSpeed;
+ 	float contactHertz;
+ 	float contactDampingRatio;
++	float softContactSpeed;
++	float softContactHertz;
++	float softContactDampingRatio;
+ 	float contactRecycleDistance;
+ 
+ 	b3FrictionCallback* frictionCallback;
+diff -ru a/src/recording.c b/src/recording.c
+--- a/src/recording.c
++++ b/src/recording.c
+@@ -402,6 +402,7 @@
+ 	b3RecW_BOOL( buf, v.invokeContactCreation );
+ 	b3RecW_BOOL( buf, v.updateBodyMass );
+ 	b3RecW_BOOL( buf, v.enableSpeculativeContact );
++	b3RecW_BOOL( buf, v.enableSoftContact );
+ 	// internalValue omitted
+ }
+ 
+diff -ru a/src/recording.h b/src/recording.h
+--- a/src/recording.h
++++ b/src/recording.h
+@@ -47,7 +47,7 @@
+ #define B3_REC_MAGIC 0x43523342u
+ 
+ // Major recording version is bumped when writers change.
+-#define B3_REC_VERSION_MAJOR 8 // maxSpringTorque
++#define B3_REC_VERSION_MAJOR 0x8008 // 8 (maxSpringTorque) with the local soft contact shape flag
+ 
+ // Minor tracks op-stream additions that keep the 48 byte header shape.
+ #define B3_REC_VERSION_MINOR 11 // maxSpringTorque
+diff -ru a/src/replay.c b/src/replay.c
+--- a/src/replay.c
++++ b/src/replay.c
+@@ -475,6 +475,7 @@
+ 	def.invokeContactCreation = b3RecR_BOOL( rdr );
+ 	def.updateBodyMass = b3RecR_BOOL( rdr );
+ 	def.enableSpeculativeContact = b3RecR_BOOL( rdr );
++	def.enableSoftContact = b3RecR_BOOL( rdr );
+ 	def.userData = NULL;
+ 	return def;
+ }
+diff -ru a/src/shape.c b/src/shape.c
+--- a/src/shape.c
++++ b/src/shape.c
+@@ -178,6 +178,7 @@
+ 	shape->flags |= def->enableHitEvents ? b3_enableHitEvents : 0;
+ 	shape->flags |= def->enablePreSolveEvents ? b3_enablePreSolveEvents : 0;
+ 	shape->flags |= def->enableSpeculativeContact ? b3_enableSpeculative : 0;
++	shape->flags |= def->enableSoftContact ? b3_enableSoftContact : 0;
+ 	shape->proxyKey = B3_NULL_INDEX;
+ 	shape->localCentroid = b3GetShapeCentroid( shape );
+ 	shape->aabbMargin = b3ComputeShapeMargin( shape );
+diff -ru a/src/shape.h b/src/shape.h
+--- a/src/shape.h
++++ b/src/shape.h
+@@ -22,6 +22,7 @@
+ 	b3_enablePreSolveEvents = 0x10,
+ 	// 0x20 is free, it was the enlarged AABB flag before the broad-phase marked the tree
+ 	b3_enableSpeculative = 0x40,
++	b3_enableSoftContact = 0x80,
+ } b3ShapeFlags;
+ 
+ typedef struct b3Shape
+diff -ru a/src/solver.h b/src/solver.h
+--- a/src/solver.h
++++ b/src/solver.h
+@@ -259,6 +259,7 @@
+ 
+ 	b3Softness contactSoftness;
+ 	b3Softness staticSoftness;
++	b3Softness softContactSoftness;
+ 
+ 	float maxLinearVelocity;
+ 
+diff -ru a/src/types.c b/src/types.c
+--- a/src/types.c
++++ b/src/types.c
+@@ -54,6 +54,9 @@
+ 	def.contactSpeed = 3.0f * lengthUnits;
+ 	def.contactHertz = 30.0f;
+ 	def.contactDampingRatio = 10.0f;
++	def.softContactSpeed = def.contactSpeed;
++	def.softContactHertz = def.contactHertz;
++	def.softContactDampingRatio = def.contactDampingRatio;
+ 
+ 	// 400 meters per second, faster than the speed of sound
+ 	def.maximumLinearSpeed = 400.0f * lengthUnits;
+diff -ru a/src/world_snapshot.c b/src/world_snapshot.c
+--- a/src/world_snapshot.c
++++ b/src/world_snapshot.c
+@@ -33,7 +33,7 @@
+ 
+ // Snapshot image magic 'BNS3' and version
+ #define B3_SNAP_MAGIC 0x33534E42u
+-#define B3_SNAP_VERSION 12u // body motion lock removal
++#define B3_SNAP_VERSION 0x8000000Cu // 12 (body motion lock removal) with the local soft contact tuning
+ 
+ #define B3_SNAP_FLAG_VALIDATION 0x1u
+ #define B3_SNAP_FLAG_DOUBLE_PRECISION 0x2u
+@@ -496,6 +496,9 @@
+ 	b3SnapW_Bytes( buf, &world->contactSpeed, sizeof( float ) );
+ 	b3SnapW_Bytes( buf, &world->contactHertz, sizeof( float ) );
+ 	b3SnapW_Bytes( buf, &world->contactDampingRatio, sizeof( float ) );
++	b3SnapW_Bytes( buf, &world->softContactSpeed, sizeof( float ) );
++	b3SnapW_Bytes( buf, &world->softContactHertz, sizeof( float ) );
++	b3SnapW_Bytes( buf, &world->softContactDampingRatio, sizeof( float ) );
+ 	b3SnapW_Bytes( buf, &world->contactRecycleDistance, sizeof( float ) );
+ 	b3SnapW_Bytes( buf, &world->stepIndex, sizeof( uint64_t ) );
+ 	b3SnapW_I32( buf, world->splitIslandId );
+@@ -524,6 +527,9 @@
+ 	b3SnapR_Bytes( r, &world->contactSpeed, sizeof( float ) );
+ 	b3SnapR_Bytes( r, &world->contactHertz, sizeof( float ) );
+ 	b3SnapR_Bytes( r, &world->contactDampingRatio, sizeof( float ) );
++	b3SnapR_Bytes( r, &world->softContactSpeed, sizeof( float ) );
++	b3SnapR_Bytes( r, &world->softContactHertz, sizeof( float ) );
++	b3SnapR_Bytes( r, &world->softContactDampingRatio, sizeof( float ) );
+ 	b3SnapR_Bytes( r, &world->contactRecycleDistance, sizeof( float ) );
+ 	b3SnapR_Bytes( r, &world->stepIndex, sizeof( uint64_t ) );
+ 	world->splitIslandId = b3SnapR_I32( r );
