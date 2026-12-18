@@ -905,6 +905,39 @@ export class ChainRig {
   }
 
   /**
+   * The whole figure was carried through the world by the rigid `map` (a rotation and a translation, no scale) with
+   * her bones: every driver and link goes along where it is, with its velocity turned likewise, and so do the drivers'
+   * samples, so the chains keep their shapes and their motion relative to her and the next sample reads no jump.
+   * Nothing is placed back on the bones (place() does that, at rest). Bodies are woken.
+   */
+  carry(map: THREE.Matrix4): void {
+    if (!this.sampled) return;
+    map.decompose(v1, q3, v2);
+    const bodies = (first: number, count: number) => {
+      if (!count) return;
+      const s = this.states;
+      this.set.read(first, count, s);
+      for (let i = 0; i < count; i++) {
+        const o = i * BODY_STATE_FLOATS;
+        v2.set(s[o]!, s[o + 1]!, s[o + 2]!).applyMatrix4(map).toArray(s, o);
+        q1.set(s[o + 3]!, s[o + 4]!, s[o + 5]!, s[o + 6]!).premultiply(q3).normalize().toArray(s, o + 3);
+        v2.set(s[o + 7]!, s[o + 8]!, s[o + 9]!).applyQuaternion(q3).toArray(s, o + 7);
+        v2.set(s[o + 10]!, s[o + 11]!, s[o + 12]!).applyQuaternion(q3).toArray(s, o + 10);
+      }
+      this.set.set(first, count, s);
+    };
+    bodies(0, this.drivers.length);
+    bodies(this.firstLink, this.links.length);
+    for (const frames of [this.prevDriver, this.curDriver]) {
+      for (let i = 0; i < this.drivers.length; i++) {
+        const o = i * FRAME_FLOATS;
+        v2.set(frames[o]!, frames[o + 1]!, frames[o + 2]!).applyMatrix4(map).toArray(frames, o);
+        q1.set(frames[o + 3]!, frames[o + 4]!, frames[o + 5]!, frames[o + 6]!).premultiply(q3).normalize().toArray(frames, o + 3);
+      }
+    }
+  }
+
+  /**
    * Before a world step of dt ending at `end` (s, relative to the last sample's time): drivers move to their pose at
    * that time, interpolated between the last two samples, so their velocities are smooth whatever the phase of the
    * steps against the frames (the world may take 0, 1 or 2 steps in a frame, or one every few frames at high display

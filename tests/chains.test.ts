@@ -615,3 +615,57 @@ test("world profile: Box3D's breakdown of the last step, finite and non-negative
   rig.dispose();
   w.dispose();
 });
+
+test("a rig carried through the world with her bones continues as if nothing had happened: shapes and velocities relative to her", async () => {
+  const e = await engine();
+  // Two identical swaying figures; B is carried (2.3 m, far beyond the teleport distance, and turned by `yaw` about the
+  // vertical) mid-swing, then small carries every frame, as a character kept at her place on a moving view is.
+  const run = (announce: boolean, yaw: number) => {
+    const a = { w: world(e), c: chain(5, 0.08, [0, -1, 0]) };
+    const b = { w: world(e), c: chain(5, 0.08, [0, -1, 0]) };
+    const rigs = [a, b].map(({ w, c }) => rigFor(w, c, { frequency: 2, zeta: 0.15, drag: 0.2 }));
+    // B's root is A's sway seen from the frame she was carried into.
+    const frame = new THREE.Matrix4();
+    const sway = new THREE.Matrix4();
+    let worst = 0;
+    let swing = 0;
+    for (let i = 0; i < 150; i++) {
+      const t = i * DT;
+      a.c.root.position.set(0.25 * Math.sin(t * 6), 1.5, 0.1 * Math.cos(t * 4));
+      a.c.root.rotation.set(0, 0.4 * Math.sin(t * 3), 0.3 * Math.sin(t * 5));
+      a.c.root.updateMatrixWorld(true);
+      const move = i === 60 ? new THREE.Matrix4().makeRotationY(THREE.MathUtils.degToRad(yaw)).setPosition(2.3, 0, -0.7) : i > 60 ? new THREE.Matrix4().makeTranslation(0.004, 0, -0.002) : null;
+      if (move) {
+        // The carry: her root and bones first (the pose of the last frame, moved), then the rig.
+        const before = frame.clone();
+        frame.premultiply(move);
+        sway.copy(frame).multiply(before.invert()).multiply(b.c.root.matrixWorld).decompose(b.c.root.position, b.c.root.quaternion, b.c.root.scale);
+        b.c.root.updateMatrixWorld(true);
+        if (announce) rigs[1]!.carry(move);
+      }
+      sway.copy(frame).multiply(a.c.root.matrixWorld).decompose(b.c.root.position, b.c.root.quaternion, b.c.root.scale);
+      step(rigs[0]!, a.w, a.c.root);
+      step(rigs[1]!, b.w, b.c.root);
+      a.c.bones.forEach((bone, j) => {
+        worst = Math.max(worst, bone.quaternion.angleTo(b.c.bones[j]!.quaternion));
+        swing = Math.max(swing, bone.quaternion.angleTo(new THREE.Quaternion()));
+      });
+    }
+    const resets = rigs[1]!.resets;
+    rigs.forEach((rig) => rig.dispose());
+    a.w.dispose();
+    b.w.dispose();
+    return { worst, swing, resets };
+  };
+  const carried = run(true, 0);
+  assert.ok(carried.swing > 0.2, `the chain swung (${carried.swing} rad)`);
+  assert.ok(carried.worst < 2e-3, `the carried chain matches the one left alone (worst ${carried.worst} rad)`);
+  assert.equal(carried.resets, 1, "nothing was placed back on the bones after the build");
+  // Turned as well, the solve is the same up to the solver's own dependence on the world's axes.
+  const turned = run(true, 70);
+  assert.ok(turned.worst < 0.03, `the turned chain matches the one left alone (worst ${turned.worst} rad)`);
+  assert.equal(turned.resets, 1);
+  // Sensitive: unannounced, the same move is a teleport (chains placed at rest) and then a drag on every frame.
+  const silent = run(false, 0);
+  assert.ok(silent.worst > 0.1, `an unannounced carry disturbs the chain (worst ${silent.worst} rad)`);
+});
