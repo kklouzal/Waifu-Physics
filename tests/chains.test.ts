@@ -669,3 +669,47 @@ test("a rig carried through the world with her bones continues as if nothing had
   const silent = run(false, 0);
   assert.ok(silent.worst > 0.1, `an unannounced carry disturbs the chain (worst ${silent.worst} rad)`);
 });
+
+test("a rig simulated away from where she is drawn (shift): a figure drawn under the floor keeps her chains on it", async () => {
+  const e = await engine();
+  // Two identical figures swaying low over a floor, their chains' ends lying on it; B is then drawn `lowered` further
+  // down (inside the floor) while her rig goes on where it was.
+  const run = (lowered: number, announce: boolean) => {
+    const [a, b] = [0, 1].map(() => {
+      const w = world(e);
+      const floor = w.addBody([0, -0.5, 0, 0, 0, 0, 1], { type: "static" });
+      w.addShape(floor, { kind: "box", half: [5, 0.5, 5] }, { density: 0, friction: 0.5 }, { category: 1, mask: -1 });
+      const c = chain(5, 0.08, [0, -1, 0]);
+      return { w, c, rig: rigFor(w, c, { frequency: 2, zeta: 0.15, drag: 0.2 }) };
+    }) as [{ w: PhysicsWorld; c: ReturnType<typeof chain>; rig: ChainRig }, { w: PhysicsWorld; c: ReturnType<typeof chain>; rig: ChainRig }];
+    let worst = 0;
+    let bent = 0;
+    for (let i = 0; i < 150; i++) {
+      const t = i * DT;
+      a.c.root.position.set(0.25 * Math.sin(t * 6), 0.3 + 0.04 * Math.sin(t * 4), 0);
+      b.c.root.position.copy(a.c.root.position);
+      if (i >= 60) b.c.root.position.y -= lowered;
+      if (i === 60 && announce) b.rig.shift.y = lowered;
+      step(a.rig, a.w, a.c.root);
+      step(b.rig, b.w, b.c.root);
+      a.c.bones.forEach((bone, j) => {
+        worst = Math.max(worst, bone.quaternion.angleTo(b.c.bones[j]!.quaternion));
+        bent = Math.max(bent, bone.quaternion.angleTo(new THREE.Quaternion()));
+      });
+    }
+    const resets = b.rig.resets;
+    for (const { w, rig } of [a, b]) {
+      rig.dispose();
+      w.dispose();
+    }
+    return { worst, bent, resets };
+  };
+  const shifted = run(0.9, true);
+  assert.ok(shifted.bent > 0.3, `the chain lies on the floor (${shifted.bent} rad)`);
+  // The carried rig's bound (above): her frames differ from the other's in float rounding only (y - 0.9 + 0.9).
+  assert.ok(shifted.worst < 2e-3, `drawn lower, the chain moves as the one left alone (worst ${shifted.worst} rad)`);
+  assert.equal(shifted.resets, 1, "nothing was placed back on the bones after the build");
+  // Sensitive: followed where she is drawn, the chain is put inside the floor and thrown out of it.
+  const followed = run(0.9, false);
+  assert.ok(followed.worst > 0.1, `without the shift the floor disturbs the chain (worst ${followed.worst} rad)`);
+});

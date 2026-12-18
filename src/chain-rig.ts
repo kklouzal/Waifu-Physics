@@ -390,6 +390,13 @@ export class ChainRig {
   private readonly maxHertz: number;
   private readonly maxZeta: number;
   private sampled = false;
+  /**
+   * Where the rig's bodies stand in the world relative to the bones they follow (m; zero: on them). A figure drawn
+   * where her physics should not be (kept at her place on a view that took her under the world's floor) is simulated
+   * this far from where she is drawn: sample() and place() read the bones that far off, and write() gives back
+   * rotations only, so nothing drawn moves. Changed together with a carry() of the bodies by the same translation.
+   */
+  readonly shift = new THREE.Vector3();
   awake = 0;
   /** Placements (build and teleports). */
   resets = 0;
@@ -856,7 +863,7 @@ export class ChainRig {
    */
   sample(dt = 0): void {
     const next = this.nextDriver;
-    for (let i = 0; i < this.drivers.length; i++) writeFrame(this.drivers[i]!.bone, next, i * FRAME_FLOATS);
+    for (let i = 0; i < this.drivers.length; i++) this.readFrame(this.drivers[i]!.bone, next, i * FRAME_FLOATS);
     if (!this.sampled) {
       this.curDriver.set(next);
       this.prevDriver.set(next);
@@ -878,25 +885,33 @@ export class ChainRig {
     this.curTime += Math.max(0, dt);
   }
 
+  /** A bone's world frame as the rig simulates it: `shift` from where it is drawn. */
+  private readFrame(bone: THREE.Object3D, out: Float32Array, at: number): void {
+    writeFrame(bone, out, at);
+    out[at] = out[at]! + this.shift.x;
+    out[at + 1] = out[at + 1]! + this.shift.y;
+    out[at + 2] = out[at + 2]! + this.shift.z;
+  }
+
   /** Both interpolation ends of link i at the bone's shown rotation relative to its parent body. */
   private setShown(l: LinkRec, i: number): void {
     const q = l.via ? q1.copy(l.via).multiply(l.bone.quaternion) : q1.copy(l.bone.quaternion);
     for (const buffer of [this.prevLocal, this.curLocal]) buffer.set([q.x, q.y, q.z, q.w, 1], i * LOCAL_FLOATS);
   }
 
-  /** Places drivers and links where the bones are now, at rest relative to them. */
+  /** Places drivers and links where the bones are now (`shift` from them), at rest relative to them. */
   place(): void {
     const s = this.states;
     s.fill(0);
-    for (let i = 0; i < this.drivers.length; i++) writeFrame(this.drivers[i]!.bone, s, i * BODY_STATE_FLOATS);
+    for (let i = 0; i < this.drivers.length; i++) this.readFrame(this.drivers[i]!.bone, s, i * BODY_STATE_FLOATS);
     this.set.set(0, this.drivers.length, s);
     s.fill(0);
     this.links.forEach((l, i) => {
       l.bone.updateWorldMatrix(false, false);
-      writeFrame(l.bone, s, i * BODY_STATE_FLOATS);
+      this.readFrame(l.bone, s, i * BODY_STATE_FLOATS);
     });
     if (this.links.length) this.set.set(this.firstLink, this.links.length, s);
-    for (let i = 0; i < this.drivers.length; i++) writeFrame(this.drivers[i]!.bone, this.curDriver, i * FRAME_FLOATS);
+    for (let i = 0; i < this.drivers.length; i++) this.readFrame(this.drivers[i]!.bone, this.curDriver, i * FRAME_FLOATS);
     this.prevDriver.set(this.curDriver);
     this.prevTime = this.curTime;
     this.links.forEach((l, i) => this.setShown(l, i));
