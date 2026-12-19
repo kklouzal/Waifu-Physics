@@ -261,6 +261,8 @@ export interface CapsuleOptions {
   angularDamping?: number;
   bullet?: boolean;
   kinematic?: boolean;
+  /** Default true. false: created out of the simulation (no broad-phase, solver or contacts) until setEnabled. */
+  enabled?: boolean;
 }
 
 /** Body type of addBody. */
@@ -342,7 +344,7 @@ export class PhysicsWorld {
   addCapsule(frame: ArrayLike<number>, o: CapsuleOptions): number {
     const e = this.live();
     const params = [o.c1[0]!, o.c1[1]!, o.c1[2]!, o.c2[0]!, o.c2[1]!, o.c2[2]!, o.radius, o.density, o.friction ?? 0.6, o.linearDamping ?? 0.05, o.angularDamping ?? 0.1, o.bullet ? 1 : 0];
-    return checkCode("addCapsule", e.call("rd_add_capsule", this.handle, e.put(0, frame, 7), e.put(8, params), o.kinematic ? 1 : 0));
+    return checkCode("addCapsule", e.call("rd_add_capsule", this.handle, e.put(0, frame, 7), e.put(8, params), o.kinematic ? 1 : 0, o.enabled === false ? 0 : 1));
   }
 
   destroyBody(body: number): void {
@@ -520,6 +522,15 @@ export class PhysicsWorld {
   /** Collision filter of every shape of bodies [first, first + count). */
   setFilter(first: number, count: number, filter: CollisionFilter): void {
     checkCode("setFilter", this.live().call("rd_set_filter", this.handle, first, count, filter.category | 0, filter.mask | 0));
+  }
+
+  /**
+   * Puts bodies [first, first + count) into the simulation (their shapes join the broad-phase where they are now; a joint
+   * joins the solver once both its bodies are in) or takes them out of it (contacts, proxies and joints go; the bodies
+   * keep their pose, shapes and joints).
+   */
+  setEnabled(first: number, count: number, enabled: boolean): void {
+    checkCode("setEnabled", this.live().call("rd_set_enabled", this.handle, first, count, enabled ? 1 : 0));
   }
 
   /** Whether bodies [first, first + count) may sleep. */

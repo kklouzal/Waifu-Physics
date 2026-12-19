@@ -56,6 +56,11 @@ Helpers for animated characters:
   reusing the ragdoll. An antipodal swing has no twist axis and is rejected.
 - `Ragdoll.setKinematic(kinematic, bodies)` and `Ragdoll.track(frames, dt)`: a partial ragdoll (one limb
   dynamic on kinematic parents that follow the animation).
+- `new Ragdoll(world, spec, { enabled: false, ... })` and `Ragdoll.enable(frames)`: build a ragdoll ahead of use
+  (bodies, shapes, joints and filters exist but nothing else in the world meets them: no broad-phase, solver,
+  contacts or ray hits) and put it in later at the given frames, at rest. It then runs bit-identically to one built
+  enabled at those frames, except against shapes created while it waited: Box3D orders new contacts by shape id,
+  and its shape ids are older than theirs (`PhysicsWorld.setEnabled` is the per-body form).
 - `Ragdoll.grabRetune(options, rampS)` and `grabFade(k)`: change the grip gradually, and let go gradually.
 - `PoseBinding.write`: key bones take the body rotations; bones folded into a body (shoulders, upper chest, a
   head on a neck body, toes) keep their animated local rotation.

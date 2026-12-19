@@ -29,7 +29,7 @@ EXPORTS="_malloc,_free,_rd_world_create,_rd_world_destroy,_rd_add_static_box,_rd
 _rd_add_spherical,_rd_add_revolute,_rd_disable_collision,_rd_drive,_rd_set_kinematic,_rd_set_bodies,_rd_track,\
 _rd_read,_rd_clamp_speeds,_rd_step,_rd_awake_body_count,_rd_grab,_rd_grab_move,_rd_grab_tune,_rd_grab_force,\
 _rd_release,_rd_pin,_rd_pin_update,_rd_raycast,_rd_unpin,\
-_rd_reserve_bodies,_rd_reserve_joints,_rd_add_body,_rd_add_shape,_rd_set_filter,_rd_set_sleep_enabled,_rd_set_awake,\
+_rd_reserve_bodies,_rd_reserve_joints,_rd_add_body,_rd_add_shape,_rd_set_filter,_rd_set_sleep_enabled,_rd_set_enabled,_rd_set_awake,\
 _rd_awake_states,_rd_set_mass,\
 _rd_sphere_query,\
 _rd_chains_create,_rd_chains_io,_rd_chains_destroy,_rd_chains_add_driver,_rd_chains_add_link,_rd_chains_add_pair,_rd_chains_ignore,_rd_chains_ignore_own,\

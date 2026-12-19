@@ -225,9 +225,10 @@ EMSCRIPTEN_KEEPALIVE int rd_add_static_box( rdWorld* w, const float* frame, cons
 	return addBody( w, id );
 }
 
-// Capsule body, created kinematic (kinematic = 1) or dynamic. frame: 7 floats (world pose); params: 12 floats
-// c1 xyz, c2 xyz (body-local capsule centres), radius, density, friction, linearDamping, angularDamping, bullet.
-EMSCRIPTEN_KEEPALIVE int rd_add_capsule( rdWorld* w, const float* frame, const float* params, int kinematic )
+// Capsule body, created kinematic (kinematic = 1) or dynamic, enabled (enabled = 1) or disabled. frame: 7 floats (world
+// pose); params: 12 floats c1 xyz, c2 xyz (body-local capsule centres), radius, density, friction, linearDamping,
+// angularDamping, bullet.
+EMSCRIPTEN_KEEPALIVE int rd_add_capsule( rdWorld* w, const float* frame, const float* params, int kinematic, int enabled )
 {
 	if ( w == NULL )
 		return RD_ERR_STATE;
@@ -249,6 +250,8 @@ EMSCRIPTEN_KEEPALIVE int rd_add_capsule( rdWorld* w, const float* frame, const f
 	bd.linearDamping = linDamp;
 	bd.angularDamping = angDamp;
 	bd.isBullet = params[11] != 0.0f;
+	// Disabled: in the world's tables only (no broad-phase proxy, no solver set, no island) until rd_set_enabled.
+	bd.isEnabled = enabled != 0;
 	b3BodyId id = b3CreateBody( w->id, &bd );
 	b3ShapeDef sd = b3DefaultShapeDef();
 	sd.density = density;
@@ -995,6 +998,28 @@ EMSCRIPTEN_KEEPALIVE int rd_set_filter( rdWorld* w, int first, int count, int ca
 		int n = b3Body_GetShapes( w->bodies[i], shapes, 8 );
 		for ( int k = 0; k < n; ++k )
 			b3Shape_SetFilter( shapes[k], filter, true );
+	}
+	return 0;
+}
+
+// Puts bodies [first, first + count) into the simulation (enabled != 0: their shapes join the broad-phase where their
+// transforms are now, joints whose two bodies are enabled join the solver) or takes them out of it (Box3D's
+// b3Body_Enable / b3Body_Disable, in index order). Validated first.
+EMSCRIPTEN_KEEPALIVE int rd_set_enabled( rdWorld* w, int first, int count, int enabled )
+{
+	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+		return RD_ERR_INDEX;
+	for ( int i = first; i < first + count; ++i )
+	{
+		if ( !w->bodyValid[i] )
+			return RD_ERR_INDEX;
+	}
+	for ( int i = first; i < first + count; ++i )
+	{
+		if ( enabled != 0 )
+			b3Body_Enable( w->bodies[i] );
+		else
+			b3Body_Disable( w->bodies[i] );
 	}
 	return 0;
 }

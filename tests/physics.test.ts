@@ -283,6 +283,71 @@ test("raycast picks the capsule it passes through", async () => {
   w.dispose();
 });
 
+test("a ragdoll built disabled changes nothing in its world until enabled, then runs bit-identically to one built enabled there", async () => {
+  const { spec } = rig({ pose: "A" });
+  const filter = { category: 2, mask: -1 & ~32 };
+  const at = restFrames(spec, 1, 0.002);
+  const elsewhere = restFrames(spec, 1.2, 3);
+  // A prop falling beside her (never touching her), the ragdoll built `early` (disabled, at other frames) or at once
+  // where she is used; then 40 untouched steps, the ragdoll put where she is, made dynamic and lifted by a hand.
+  const run = (e: PhysicsEngine, early: boolean | null) => {
+    const w = e.createWorld({ subSteps: 16, maxLinearSpeed: 40, constraintHertz: 240, constraintDamping: 2, enableSleep: true });
+    w.addStaticBox([0, -0.5, 0, 0, 0, 0, 1], [20, 0.5, 20], 0.8);
+    let rd = early ? new Ragdoll(w, spec, { scale: 1, massKg: 55, frames: elsewhere, kinematic: true, filter, enabled: false }) : null;
+    if (rd) {
+      assert.equal(rd.enabled, false);
+      assert.equal(w.raycast([0, 3.5, 3], [0, 0, -6]), null, "a disabled ragdoll is not hit");
+    }
+    const box = w.addBody([1.5, 1, 0, 0, 0, 0, 1], { type: "dynamic" });
+    w.addShape(box, { kind: "box", half: [0.1, 0.1, 0.1] }, { density: 400, friction: 0.6 }, { category: 4, mask: -1 });
+    const s = new Float32Array(BODY_STATE_FLOATS);
+    let hash = 0x811c9dc5;
+    const mix = (a: Float32Array) => {
+      const u = new Uint32Array(a.buffer, a.byteOffset, a.length);
+      for (let i = 0; i < u.length; i++) hash = Math.imul(hash ^ u[i]!, 16777619) >>> 0;
+    };
+    for (let f = 0; f < 40; f++) {
+      w.step(1 / 60);
+      w.read(box, 1, s);
+      mix(s);
+    }
+    const untouched = hash;
+    if (early === null) return { untouched, used: 0 };
+    if (rd) rd.enable(at);
+    else rd = new Ragdoll(w, spec, { scale: 1, massKg: 55, frames: at, kinematic: true, filter });
+    assert.equal(rd.enabled, true);
+    const states = new Float32Array(rd.state);
+    rd.teleport(states);
+    rd.setKinematic(false);
+    const hand = spec.index.get("handR")!;
+    const p = new THREE.Vector3();
+    const q = new THREE.Quaternion();
+    rd.bodyPose(hand, p, q);
+    rd.grab(hand, p.clone(), { hertz: 4, damping: 0.9, forceScale: 3 });
+    const hertz = new Float32Array(spec.joints.length).fill(8);
+    const damping = new Float32Array(spec.joints.length).fill(1);
+    for (let f = 0; f < 120; f++) {
+      p.y = Math.min(p.y + 0.02, 2.4);
+      rd.grabMove(p, 1 / 60);
+      rd.drive(at, hertz, damping, DEFAULT_HIP_RANGE);
+      w.step(1 / 60);
+      mix(rd.read());
+      w.read(box, 1, s);
+      mix(s);
+    }
+    w.dispose();
+    return { untouched, used: hash };
+  };
+  for (const build of ["simd", "scalar"] as const) {
+    const e = await engine(build);
+    const none = run(e, null);
+    const early = run(e, true);
+    const late = run(e, false);
+    assert.equal(early.untouched, none.untouched, `${build}: the world before enable() is the world without her`);
+    assert.equal(early.used, late.used, `${build}: enabled later = built there`);
+  }
+});
+
 test("pose binding: reading the rest pose gives the body frames; writing them back changes no bone", () => {
   const h = syntheticHumanoid({ pose: "A" });
   h.root.scale.setScalar(1.3);

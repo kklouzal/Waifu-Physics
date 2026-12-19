@@ -33,6 +33,11 @@ export interface RagdollOptions {
   frictionShare?: number;
   /** Collision filter of every body (default: the native ragdoll category, colliding with everything). */
   filter?: CollisionFilter;
+  /**
+   * Bodies start in the simulation. Default true. false: the ragdoll is built (bodies, shapes, joints, filters) but out
+   * of the simulation (no broad-phase, solver, contacts or ray hits) until enable(); its world is unchanged until then.
+   */
+  enabled?: boolean;
 }
 
 export interface GrabOptions {
@@ -78,6 +83,7 @@ export class Ragdoll {
   private readonly parentRotation = new Float32Array(4);
   private readonly speedLimits: Float32Array;
   private readonly kinematic: Uint8Array;
+  private enabledFlag: boolean;
   private readonly rotation = new THREE.Quaternion();
   private grabbed = -1;
   private grabRamp: { t: number; duration: number; hertz: number; damping: number; maxForce: number; hertzFrom: number; forceFrom: number } | null = null;
@@ -120,7 +126,8 @@ export class Ragdoll {
           linearDamping: 0.05,
           // Light distal bodies whip at release (89 rad/s hands in the spike): more angular damping there.
           angularDamping: isDistal ? 1.0 : 0.15,
-          kinematic: options.kinematic ?? true
+          kinematic: options.kinematic ?? true,
+          enabled: options.enabled ?? true
         });
         created.push(id);
         if (first < 0) first = id;
@@ -131,6 +138,7 @@ export class Ragdoll {
       world.setSleepEnabled(first, n, false);
       if (options.filter) world.setFilter(first, n, options.filter);
       this.kinematic = new Uint8Array(n).fill(options.kinematic === false ? 0 : 1);
+      this.enabledFlag = options.enabled ?? true;
       // From the shares (the engine reports 0 for kinematic bodies); the densities above give the same.
       this.masses = Float32Array.from(spec.bodies, (b) => b.massShare * massKg);
       this.mass = this.masses.reduce((a, b) => a + b, 0);
@@ -197,6 +205,27 @@ export class Ragdoll {
     this.grabbed = -1;
     this.grabRamp = null;
     this.supportPin = -1;
+  }
+
+  /** The bodies are in the simulation (see RagdollOptions.enabled). */
+  get enabled(): boolean {
+    return this.enabledFlag;
+  }
+
+  /**
+   * Puts a ragdoll built with `enabled: false` into the simulation at world frames (FRAME_FLOATS per body), at rest:
+   * the state a ragdoll built enabled at these frames starts in. Once only; a no-op when already enabled.
+   */
+  enable(frames: Float32Array): void {
+    if (this.enabledFlag) return;
+    if (frames.length < this.n * FRAME_FLOATS) throw new Error("ragdoll: enable frames too short");
+    const s = this.state;
+    s.fill(0);
+    for (let i = 0; i < this.n; i++) s.set(frames.subarray(i * FRAME_FLOATS, (i + 1) * FRAME_FLOATS), i * BODY_STATE_FLOATS);
+    this.world.setBodies(this.first, this.n, s);
+    this.world.setEnabled(this.first, this.n, true);
+    this.enabledFlag = true;
+    this.read();
   }
 
   /** Metres per root unit. */
