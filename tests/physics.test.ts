@@ -348,6 +348,33 @@ test("a ragdoll built disabled changes nothing in its world until enabled, then 
   }
 });
 
+test("a ragdoll taken out by disable() leaves nothing in its world (no ray hits, grab and support pin gone) and goes back in kinematic at the given frames", async () => {
+  const e = await engine();
+  const { spec } = rig();
+  const w = e.createWorld();
+  const frames = restFrames(spec);
+  const rd = new Ragdoll(w, spec, { scale: 1, massKg: 55, frames });
+  const head = spec.index.get("head")!;
+  const hy = frames[head * FRAME_FLOATS + 1]! + 0.1;
+  rd.setKinematic(false);
+  const p = new THREE.Vector3();
+  rd.bodyPose(head, p, new THREE.Quaternion());
+  rd.grab(head, p.clone(), { hertz: 4, damping: 0.9, forceScale: 3 });
+  rd.support(frames.subarray(0, FRAME_FLOATS), 1, 1 / 60);
+  w.step(1 / 60);
+  rd.disable();
+  assert.equal(rd.enabled, false);
+  assert.equal(rd.grabbedBody, -1);
+  assert.equal(w.raycast([0, hy, 3], [0, 0, -6]), null);
+  assert.equal(w.awakeBodyCount(), 0, "nothing of hers is stepped");
+  const lifted = restFrames(spec, 1, 0.5);
+  rd.enable(lifted);
+  assert.equal(rd.isKinematic(head), true);
+  assert.equal(w.raycast([0, hy + 0.5, 3], [0, 0, -6])?.body, rd.first + head);
+  assert.ok(Math.abs(rd.state[head * 13 + 1]! - lifted[head * FRAME_FLOATS + 1]!) < 1e-6);
+  w.dispose();
+});
+
 test("pose binding: reading the rest pose gives the body frames; writing them back changes no bone", () => {
   const h = syntheticHumanoid({ pose: "A" });
   h.root.scale.setScalar(1.3);

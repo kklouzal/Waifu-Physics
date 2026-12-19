@@ -60,7 +60,8 @@ Helpers for animated characters:
   (bodies, shapes, joints and filters exist but nothing else in the world meets them: no broad-phase, solver,
   contacts or ray hits) and put it in later at the given frames, at rest. It then runs bit-identically to one built
   enabled at those frames, except against shapes created while it waited: Box3D orders new contacts by shape id,
-  and its shape ids are older than theirs (`PhysicsWorld.setEnabled` is the per-body form).
+  and its shape ids are older than theirs (`PhysicsWorld.setEnabled` is the per-body form). `Ragdoll.disable()` takes
+  it out again (grab released, support pin removed, bodies kinematic) for a later `enable(frames)`.
 - `Ragdoll.grabRetune(options, rampS)` and `grabFade(k)`: change the grip gradually, and let go gradually.
 - `PoseBinding.write`: key bones take the body rotations; bones folded into a body (shoulders, upper chest, a
   head on a neck body, toes) keep their animated local rotation.

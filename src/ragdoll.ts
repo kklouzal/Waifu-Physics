@@ -213,8 +213,9 @@ export class Ragdoll {
   }
 
   /**
-   * Puts a ragdoll built with `enabled: false` into the simulation at world frames (FRAME_FLOATS per body), at rest:
-   * the state a ragdoll built enabled at these frames starts in. Once only; a no-op when already enabled.
+   * Puts a ragdoll built with `enabled: false` (or taken out by disable()) into the simulation at world frames
+   * (FRAME_FLOATS per body), at rest: the state a ragdoll built enabled at these frames starts in. A no-op when
+   * already enabled.
    */
   enable(frames: Float32Array): void {
     if (this.enabledFlag) return;
@@ -226,6 +227,23 @@ export class Ragdoll {
     this.world.setEnabled(this.first, this.n, true);
     this.enabledFlag = true;
     this.read();
+  }
+
+  /**
+   * Takes the ragdoll out of the simulation until enable() (kept for later use: its bodies, shapes, joints and
+   * filters stay): the grab is released, the support pin removed and every body made kinematic first. A no-op when
+   * already out.
+   */
+  disable(): void {
+    if (!this.enabledFlag) return;
+    this.release();
+    if (this.supportPin >= 0) {
+      this.world.unpin(this.supportPin);
+      this.supportPin = -1;
+    }
+    this.setKinematic(true);
+    this.world.setEnabled(this.first, this.n, false);
+    this.enabledFlag = false;
   }
 
   /** Metres per root unit. */
