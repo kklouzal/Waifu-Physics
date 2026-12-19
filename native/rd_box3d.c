@@ -1500,11 +1500,39 @@ typedef struct rdChains
 	// (links) collider slots it met at build already overlapping (rest contact): left to the soft contact.
 	uint64_t* softSlots;
 	int slotCount;
+	// (colliders) their world shapes, read once per rd_chains_project (chainReadColliders).
+	struct chainRound* round;
 	// Its shapes (links and colliders) enable soft contact: they meet each other with the world's soft contact tuning.
 	bool softContact;
 } rdChains;
 
 static bool chainRoundShape( b3ShapeId shape, b3Vec3* a, b3Vec3* b, float* radius );
+
+// A collider's world core segment [a, b] and radius (round: a capsule or sphere; other shapes are not projected from),
+// its filter, and a sphere around it (centre, radius `bound`).
+typedef struct chainRound
+{
+	b3Vec3 a, b, centre;
+	float radius, bound;
+	b3Filter filter;
+	bool round;
+} chainRound;
+
+// Centre and radius of a sphere around the round shape [a, b] with radius r.
+static void chainBound( b3Vec3 a, b3Vec3 b, float r, b3Vec3* centre, float* bound )
+{
+	*centre = b3MulSV( 0.5f, b3Add( a, b ) );
+	*bound = 0.5f * b3Length( b3Sub( b, a ) ) + r;
+}
+
+// Distance (m) from world point p to the surface of the round shape with core segment [a, b] (<= 0 inside).
+static float chainRoundDistance( b3Vec3 a, b3Vec3 b, float radius, b3Vec3 p )
+{
+	b3Vec3 ab = b3Sub( b, a );
+	float len2 = b3Dot( ab, ab );
+	float u = len2 > 1.0e-12f ? b3ClampFloat( b3Dot( b3Sub( p, a ), ab ) / len2, 0.0f, 1.0f ) : 0.0f;
+	return b3Length( b3Sub( p, b3MulAdd( a, u, ab ) ) ) - radius;
+}
 
 // Distance (m) from world point p to the surface of shape `shape` (<= 0 inside). Capsules and spheres exactly;
 // other shapes through Box3D's closest point (0 inside).
@@ -1513,12 +1541,7 @@ static float chainSurfaceDistance( b3ShapeId shape, b3Vec3 p )
 	b3Vec3 a, b;
 	float radius;
 	if ( chainRoundShape( shape, &a, &b, &radius ) )
-	{
-		b3Vec3 ab = b3Sub( b, a );
-		float len2 = b3Dot( ab, ab );
-		float u = len2 > 1.0e-12f ? b3ClampFloat( b3Dot( b3Sub( p, a ), ab ) / len2, 0.0f, 1.0f ) : 0.0f;
-		return b3Length( b3Sub( p, b3MulAdd( a, u, ab ) ) ) - radius;
-	}
+		return chainRoundDistance( a, b, radius, p );
 	return b3Length( b3Sub( b3Shape_GetClosestPoint( shape, p ), p ) );
 }
 
@@ -1660,8 +1683,9 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 	c->slot = calloc( (size_t)capacity, sizeof( int ) );
 	c->ignoreSlots = calloc( (size_t)capacity, sizeof( uint64_t ) );
 	c->softSlots = calloc( (size_t)capacity, sizeof( uint64_t ) );
+	c->round = calloc( (size_t)capacity, sizeof( chainRound ) );
 	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io || !c->anchor || !c->refs || !c->shapes ||
-		 !c->slot || !c->ignoreSlots || !c->softSlots )
+		 !c->slot || !c->ignoreSlots || !c->softSlots || !c->round )
 	{
 		free( c->bodies );
 		free( c->isLink );
@@ -1676,6 +1700,7 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 		free( c->slot );
 		free( c->ignoreSlots );
 		free( c->softSlots );
+		free( c->round );
 		free( c );
 		return NULL;
 	}
@@ -1711,6 +1736,7 @@ EMSCRIPTEN_KEEPALIVE void rd_chains_destroy( rdChains* c, int destroyBodies )
 	free( c->slot );
 	free( c->ignoreSlots );
 	free( c->softSlots );
+	free( c->round );
 	free( c );
 }
 
@@ -1999,7 +2025,24 @@ static void chainClosestPoints( b3Vec3 p1, b3Vec3 q1, b3Vec3 p2, b3Vec3 q2, b3Ve
 	*c2 = b3MulAdd( p2, t, d2 );
 }
 
-// Summed overlap (m) of segment [a, b] with radius r and the colliders of set c in slots `slots`.
+// Reads every collider's world shape and filter into c->round. The projection turns links only: the colliders (drivers)
+// stay where the step left them through it, so it reads each once per call, not once per link it tests.
+static void chainReadColliders( rdChains* c )
+{
+	for ( int d = 0; d < c->count; ++d )
+	{
+		if ( c->slot[d] < 0 )
+			continue;
+		chainRound* s = c->round + d;
+		s->round = chainRoundShape( c->shapes[d], &s->a, &s->b, &s->radius );
+		if ( s->round )
+			chainBound( s->a, s->b, s->radius, &s->centre, &s->bound );
+		s->filter = b3Shape_GetFilter( c->shapes[d] );
+	}
+}
+
+// Summed overlap (m) of segment [a, b] with radius r and the colliders of set c in slots `slots` (c->round as read by
+// chainReadColliders).
 static float chainIgnoredOverlap( const rdChains* c, uint64_t slots, b3Vec3 a, b3Vec3 b, float r )
 {
 	float deepest = 0.0f;
@@ -2008,19 +2051,21 @@ static float chainIgnoredOverlap( const rdChains* c, uint64_t slots, b3Vec3 a, b
 		int slot = c->slot[d];
 		if ( slot < 0 || ( ( slots >> slot ) & 1u ) == 0 )
 			continue;
-		b3Vec3 ca, cb;
-		float cr;
-		if ( !chainRoundShape( c->shapes[d], &ca, &cb, &cr ) )
+		const chainRound* s = c->round + d;
+		if ( !s->round )
 			continue;
 		b3Vec3 p1, p2;
-		chainClosestPoints( a, b, ca, cb, &p1, &p2 );
-		deepest += b3MaxFloat( 0.0f, r + cr - b3Length( b3Sub( p1, p2 ) ) );
+		chainClosestPoints( a, b, s->a, s->b, &p1, &p2 );
+		deepest += b3MaxFloat( 0.0f, r + s->radius - b3Length( b3Sub( p1, p2 ) ) );
 	}
 	return deepest;
 }
 
 // Overlap a link may keep with a collider of its set after rd_chains_project (m).
 #define RD_CHAIN_PROJECT_SLOP 0.0005f
+// A link and a collider whose bounding spheres are this far apart (m) or more overlap by less than -1 mm, far under the
+// slop whatever the rounding: rd_chains_project skips them before computing their closest points.
+#define RD_CHAIN_PROJECT_BOUND_GAP 0.001f
 // Largest turn (rad) one projection applies to a link.
 #define RD_CHAIN_PROJECT_MAX_TURN 0.35f
 // A projection moves nothing it turns (the link, its chain below it and the chains branching off them) further than
@@ -2051,24 +2096,35 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_project( rdChains* c, int first, int count )
 	if ( !chainOk( c, first, count ) )
 		return RD_ERR_INDEX;
 	int turned = 0;
+	chainReadColliders( c );
 	for ( int i = first; i < first + count; ++i )
 	{
 		if ( !c->isLink[i] || B3_IS_NULL( c->shapes[i] ) )
 			continue;
 		b3Filter lf = b3Shape_GetFilter( c->shapes[i] );
+		// The link's world shape, read again after each turn of it below (nothing else moves it here).
+		b3Vec3 la, lb, lc;
+		float lr, lbound = 0.0f;
+		bool linkRound = chainRoundShape( c->shapes[i], &la, &lb, &lr );
+		if ( linkRound )
+			chainBound( la, lb, lr, &lc, &lbound );
 		bool moved = false;
 		for ( int d = 0; d < c->count; ++d )
 		{
 			int slot = c->slot[d];
 			if ( slot < 0 || ( ( c->ignoreSlots[i] | c->softSlots[i] ) >> slot ) & 1u )
 				continue;
-			b3Filter df = b3Shape_GetFilter( c->shapes[d] );
+			const chainRound* col = c->round + d;
+			b3Filter df = col->filter;
 			if ( ( lf.categoryBits & df.maskBits ) == 0 || ( df.categoryBits & lf.maskBits ) == 0 )
 				continue;
-			b3Vec3 la, lb, ca, cb;
-			float lr, cr;
-			if ( !chainRoundShape( c->shapes[i], &la, &lb, &lr ) || !chainRoundShape( c->shapes[d], &ca, &cb, &cr ) )
+			if ( !linkRound || !col->round )
 				continue;
+			float reachBoth = lbound + col->bound + RD_CHAIN_PROJECT_BOUND_GAP;
+			if ( b3LengthSquared( b3Sub( lc, col->centre ) ) > reachBoth * reachBoth )
+				continue;
+			b3Vec3 ca = col->a, cb = col->b;
+			float cr = col->radius;
 			b3Vec3 pl, pc;
 			chainClosestPoints( la, lb, ca, cb, &pl, &pc );
 			b3Vec3 gap = b3Sub( pl, pc );
@@ -2079,7 +2135,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_project( rdChains* c, int first, int count )
 			b3WorldTransform pt = b3Body_GetTransform( c->bodies[c->parent[i]] );
 			const float* an = c->anchor + 3 * i;
 			b3Vec3 anchor = b3Add( b3RotateVector( pt.q, ( b3Vec3 ){ an[0], an[1], an[2] } ), pt.p );
-			if ( chainSurfaceDistance( c->shapes[d], anchor ) < RD_CHAIN_ANCHOR_SLOP )
+			if ( chainRoundDistance( ca, cb, cr, anchor ) < RD_CHAIN_ANCHOR_SLOP )
 				continue;
 			b3Vec3 n = b3MulSV( 1.0f / dist, gap );
 			b3Vec3 r = b3Sub( pl, anchor );
@@ -2154,6 +2210,9 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_project( rdChains* c, int first, int count )
 				}
 			}
 			moved = true;
+			linkRound = chainRoundShape( c->shapes[i], &la, &lb, &lr );
+			if ( linkRound )
+				chainBound( la, lb, lr, &lc, &lbound );
 		}
 		turned += moved ? 1 : 0;
 	}
