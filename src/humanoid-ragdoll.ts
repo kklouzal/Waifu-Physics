@@ -231,9 +231,32 @@ function sampleLimits(meshes: readonly THREE.SkinnedMesh[], stride: number, budg
 }
 
 /**
+ * Whether two skinned meshes are the same vertices: the primitives of one glTF mesh (one per material) are separate
+ * three meshes over the very same position and skin attributes, bones and placement (and morph state). A scan visits
+ * them once: counted per primitive, a mesh of seven materials spent seven slots of the budget on every vertex it
+ * sampled, and a limb kept a handful of distinct vertices for its fit.
+ */
+function sameSkinnedVertices(a: THREE.SkinnedMesh, b: THREE.SkinnedMesh): boolean {
+  const ga = a.geometry;
+  const gb = b.geometry;
+  if (ga.attributes.position !== gb.attributes.position || ga.attributes.skinIndex !== gb.attributes.skinIndex || ga.attributes.skinWeight !== gb.attributes.skinWeight) return false;
+  if (!a.skeleton || !b.skeleton) return false;
+  const ba = a.skeleton.bones;
+  const bb = b.skeleton.bones;
+  if (ba.length !== bb.length || ba.some((bone, i) => bone !== bb[i]) || !a.matrixWorld.equals(b.matrixWorld)) return false;
+  // getVertexPosition applies the morph targets at each mesh's influences.
+  const ma = ga.morphAttributes.position ?? [];
+  const mb = gb.morphAttributes.position ?? [];
+  const ia = a.morphTargetInfluences ?? [];
+  const ib = b.morphTargetInfluences ?? [];
+  return ga.morphTargetsRelative === gb.morphTargetsRelative && ma.length === mb.length && ma.every((m, i) => m === mb[i] && (ia[i] ?? 0) === (ib[i] ?? 0));
+}
+
+/**
  * Calls `visit` with the dominant bone (largest skin weight) and world rest position of skinned vertices of
  * `meshes`, evenly strided so that at most `maxVertices` are visited in total, whose dominant bone `accept`s (default:
- * all; the stride is over every vertex either way). The vector is reused.
+ * all; the stride is over every vertex either way). Meshes that are the same vertices (sameSkinnedVertices: a glTF
+ * mesh's primitives) are scanned once. The vector is reused.
  * Use a nonnegative whole number, or Infinity for an uncapped scan. Zero visits nothing.
  * Publish in-place changes to either skin attribute with Three's needsUpdate before scanning.
  */
@@ -247,19 +270,23 @@ export function forEachSkinnedVertex(
   if (maxVertices !== Infinity && (!Number.isSafeInteger(maxVertices) || maxVertices < 0)) {
     throw new RangeError("maxVertices must be a nonnegative safe integer or Infinity");
   }
-  const total = meshes.reduce((sum, mesh) => sum + mesh.geometry.attributes.position!.count, 0);
+  const distinct: THREE.SkinnedMesh[] = [];
+  for (const mesh of meshes) {
+    mesh.updateMatrixWorld(true);
+    if (!distinct.some((kept) => sameSkinnedVertices(kept, mesh))) distinct.push(mesh);
+  }
+  const total = distinct.reduce((sum, mesh) => sum + mesh.geometry.attributes.position!.count, 0);
   const stride = Math.max(1, Math.ceil(total / maxVertices));
-  const limits = sampleLimits(meshes, stride, maxVertices);
+  const limits = sampleLimits(distinct, stride, maxVertices);
   const v = new THREE.Vector3();
-  for (let part = 0; part < meshes.length; part++) {
-    const mesh = meshes[part]!;
+  for (let part = 0; part < distinct.length; part++) {
+    const mesh = distinct[part]!;
     const limit = limits?.[part];
     if (limit === 0) continue;
     const g = mesh.geometry;
     const si = g.attributes.skinIndex;
     const sw = g.attributes.skinWeight;
     if (!si || !sw || !mesh.skeleton) continue;
-    mesh.updateMatrixWorld(true);
     const count = g.attributes.position!.count;
     const dominant = dominantBones(si, sw);
     const end = limit === 1 ? 1 : count;

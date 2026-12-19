@@ -66,3 +66,40 @@ test("zero is an empty scan, Infinity is uncapped and malformed budgets fail bef
     assert.throws(() => forEachSkinnedVertex([mesh], bad, assert.fail), RangeError);
   }
 });
+
+test("primitives over the same vertices (a glTF mesh's materials) are scanned once, so a budget samples distinct vertices", () => {
+  const base = primitive(40, 0);
+  // One more material of the same mesh: the same attributes, bones and placement.
+  const material = new THREE.SkinnedMesh(new THREE.BufferGeometry());
+  for (const name of ["position", "skinIndex", "skinWeight"]) material.geometry.setAttribute(name, base.geometry.getAttribute(name));
+  material.bind(new THREE.Skeleton(base.skeleton.bones));
+  const other = primitive(40, 1);
+  const scan = (meshes: THREE.SkinnedMesh[], budget: number) => {
+    const visited: number[][] = [];
+    forEachSkinnedVertex(meshes, budget, (_, p) => visited.push([p.x, p.y]));
+    return visited;
+  };
+  assert.deepEqual(scan([base, material, other], 80), scan([base, other], 80));
+  assert.equal(scan([base, material, other], 40).length, 40);
+  // Not the same vertices: placed elsewhere, other bones, or other morph influences.
+  const moved = new THREE.SkinnedMesh(material.geometry);
+  moved.bind(new THREE.Skeleton(base.skeleton.bones));
+  moved.position.x = 5;
+  assert.equal(scan([base, moved], Infinity).length, 80);
+  const rebound = new THREE.SkinnedMesh(material.geometry);
+  rebound.bind(new THREE.Skeleton([new THREE.Bone()]));
+  assert.equal(scan([base, rebound], Infinity).length, 80);
+  const morphed = [base, material].map((mesh) => {
+    const m = new THREE.SkinnedMesh(mesh.geometry.clone());
+    for (const name of ["position", "skinIndex", "skinWeight"]) m.geometry.setAttribute(name, base.geometry.getAttribute(name));
+    m.geometry.morphAttributes.position = [new THREE.Float32BufferAttribute(new Float32Array(40 * 3).fill(1), 3)];
+    m.bind(new THREE.Skeleton(base.skeleton.bones));
+    m.updateMorphTargets();
+    return m;
+  });
+  morphed[1]!.geometry.morphAttributes.position = morphed[0]!.geometry.morphAttributes.position;
+  morphed[1]!.morphTargetInfluences![0] = 1;
+  assert.equal(scan(morphed, Infinity).length, 80);
+  morphed[1]!.morphTargetInfluences![0] = 0;
+  assert.equal(scan(morphed, Infinity).length, 40);
+});
