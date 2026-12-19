@@ -375,6 +375,55 @@ test("a ragdoll taken out by disable() leaves nothing in its world (no ray hits,
   w.dispose();
 });
 
+test("disable() then enable(frames) leaves a used ragdoll as it would be had it stayed in the world kinematic and been placed there", async () => {
+  const { spec } = rig({ pose: "A" });
+  const at = restFrames(spec, 1, 0.002);
+  const there = restFrames(spec, 1, 0.3);
+  const hand = spec.index.get("handR")!;
+  const hertz = new Float32Array(spec.joints.length).fill(8);
+  const damping = new Float32Array(spec.joints.length).fill(1);
+  const lift = (w: ReturnType<PhysicsEngine["createWorld"]>, rd: Ragdoll, target: Float32Array, frames: number, mix?: (a: Float32Array) => void) => {
+    const states = new Float32Array(rd.state.length);
+    for (let i = 0; i < rd.n; i++) states.set(target.subarray(i * FRAME_FLOATS, (i + 1) * FRAME_FLOATS), i * BODY_STATE_FLOATS);
+    rd.teleport(states);
+    rd.setKinematic(false);
+    const p = new THREE.Vector3();
+    rd.bodyPose(hand, p, new THREE.Quaternion());
+    rd.grab(hand, p.clone(), { hertz: 4, damping: 0.9, forceScale: 3 });
+    for (let f = 0; f < frames; f++) {
+      p.y = Math.min(p.y + 0.02, 2.4);
+      rd.grabMove(p, 1 / 60);
+      rd.drive(target, hertz, damping, DEFAULT_HIP_RANGE);
+      w.step(1 / 60);
+      mix?.(rd.read());
+    }
+  };
+  // Lifted by a hand (its joints' solver state is what a later grab warm-starts from), let go mid-air and made
+  // kinematic; 30 steps either out of the world or kinematic in it; then lifted again from `there`.
+  const run = (e: PhysicsEngine, out: boolean) => {
+    const w = e.createWorld({ subSteps: 16, maxLinearSpeed: 40, constraintHertz: 240, constraintDamping: 2 });
+    w.addStaticBox([0, -0.5, 0, 0, 0, 0, 1], [20, 0.5, 20], 0.8);
+    const rd = new Ragdoll(w, spec, { scale: 1, massKg: 55, frames: at, kinematic: true });
+    lift(w, rd, at, 60);
+    rd.release();
+    rd.setKinematic(true);
+    if (out) rd.disable();
+    for (let f = 0; f < 30; f++) w.step(1 / 60);
+    if (out) rd.enable(there);
+    let hash = 0x811c9dc5;
+    lift(w, rd, there, 90, (a) => {
+      const u = new Uint32Array(a.buffer, a.byteOffset, a.length);
+      for (let i = 0; i < u.length; i++) hash = Math.imul(hash ^ u[i]!, 16777619) >>> 0;
+    });
+    w.dispose();
+    return hash;
+  };
+  for (const build of ["simd", "scalar"] as const) {
+    const e = await engine(build);
+    assert.equal(run(e, true), run(e, false), build);
+  }
+});
+
 test("pose binding: reading the rest pose gives the body frames; writing them back changes no bone", () => {
   const h = syntheticHumanoid({ pose: "A" });
   h.root.scale.setScalar(1.3);

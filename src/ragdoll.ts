@@ -230,9 +230,9 @@ export class Ragdoll {
   }
 
   /**
-   * Takes the ragdoll out of the simulation until enable() (kept for later use: its bodies, shapes, joints and
-   * filters stay): the grab is released, the support pin removed and every body made kinematic first. A no-op when
-   * already out.
+   * Takes the ragdoll out of the simulation until enable() (kept for later use: its bodies, shapes, joints with their
+   * frames and warm-start state, and filters stay, as they would for a kinematic ragdoll left in the world): the grab
+   * is released, the support pin removed and every body made kinematic first. A no-op when already out.
    */
   disable(): void {
     if (!this.enabledFlag) return;
