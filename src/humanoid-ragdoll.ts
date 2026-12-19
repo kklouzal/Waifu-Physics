@@ -232,7 +232,7 @@ function sampleLimits(meshes: readonly THREE.SkinnedMesh[], stride: number, budg
 
 /**
  * Whether two skinned meshes are the same vertices: the primitives of one glTF mesh (one per material) are separate
- * three meshes over the very same position and skin attributes, bones and placement (and morph state). A scan visits
+ * three meshes over the very same position and skin attributes, bones, bind and placement (and morph state). A scan visits
  * them once: counted per primitive, a mesh of seven materials spent seven slots of the budget on every vertex it
  * sampled, and a limb kept a handful of distinct vertices for its fit.
  */
@@ -244,6 +244,10 @@ function sameSkinnedVertices(a: THREE.SkinnedMesh, b: THREE.SkinnedMesh): boolea
   const ba = a.skeleton.bones;
   const bb = b.skeleton.bones;
   if (ba.length !== bb.length || ba.some((bone, i) => bone !== bb[i]) || !a.matrixWorld.equals(b.matrixWorld)) return false;
+  // getVertexPosition skins through each mesh's bind matrix and its skeleton's bone inverses: the same bind too (glTF
+  // primitives get a skeleton each, with equal inverses).
+  const inv = b.skeleton.boneInverses;
+  if (!a.bindMatrix.equals(b.bindMatrix) || (a.skeleton !== b.skeleton && a.skeleton.boneInverses.some((m, i) => !inv[i] || !m.equals(inv[i])))) return false;
   // getVertexPosition applies the morph targets at each mesh's influences.
   const ma = ga.morphAttributes.position ?? [];
   const mb = gb.morphAttributes.position ?? [];

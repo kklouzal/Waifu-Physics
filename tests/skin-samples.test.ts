@@ -89,6 +89,13 @@ test("primitives over the same vertices (a glTF mesh's materials) are scanned on
   const rebound = new THREE.SkinnedMesh(material.geometry);
   rebound.bind(new THREE.Skeleton([new THREE.Bone()]));
   assert.equal(scan([base, rebound], Infinity).length, 80);
+  // The same bones bound otherwise: another bind matrix, or other bone inverses.
+  const rebind = new THREE.SkinnedMesh(material.geometry);
+  rebind.bind(new THREE.Skeleton(base.skeleton.bones), new THREE.Matrix4().makeTranslation(0, 0, 2));
+  assert.equal(scan([base, rebind], Infinity).length, 80);
+  const reinverse = new THREE.SkinnedMesh(material.geometry);
+  reinverse.bind(new THREE.Skeleton(base.skeleton.bones, [new THREE.Matrix4().makeTranslation(0, 0, 2)]), base.bindMatrix);
+  assert.equal(scan([base, reinverse], Infinity).length, 80);
   const morphed = [base, material].map((mesh) => {
     const m = new THREE.SkinnedMesh(mesh.geometry.clone());
     for (const name of ["position", "skinIndex", "skinWeight"]) m.geometry.setAttribute(name, base.geometry.getAttribute(name));
