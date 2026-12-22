@@ -200,6 +200,10 @@ high-water mark and does not shrink (`engine.memoryBytes`).
 `buildRagdollSpec` throws `RagdollSpecError` for rigs missing a required bone or producing a non-finite or
 empty body, so such a spec never reaches the engine.
 
+Building a spec reads thousands of skinned vertices, tens of milliseconds for a dense character.
+`buildRagdollSpecSteps` (and `forEachSkinnedVertexSteps`) do the same work as a generator that yields about every
+millisecond, so that a page can draw in between; the bones and meshes must stay as they are until it is done.
+
 ## Building
 
 Deploy the loader and both binaries together with versioned URLs. Their minified exports are positional.

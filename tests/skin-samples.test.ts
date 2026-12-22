@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as THREE from "three";
-import { buildRagdollSpec, forEachSkinnedVertex } from "../src/index.js";
+import { buildRagdollSpec, buildRagdollSpecSteps, forEachSkinnedVertex, forEachSkinnedVertexSteps } from "../src/index.js";
 import { syntheticHumanoid } from "./synthetic-humanoid.js";
 
 function primitive(size: number, part: number): THREE.SkinnedMesh {
@@ -109,4 +109,35 @@ test("primitives over the same vertices (a glTF mesh's materials) are scanned on
   assert.equal(scan(morphed, Infinity).length, 80);
   morphed[1]!.morphTargetInfluences![0] = 0;
   assert.equal(scan(morphed, Infinity).length, 40);
+});
+
+test("a scan and a ragdoll's fit in steps give what they give in one go, two characters' steps taken in turn", () => {
+  const primitives = [3000, 20000, 0, 700].map(primitive);
+  const scan = (budget: number, steps: boolean) => {
+    const visited: number[][] = [];
+    let most = 0, last = 0;
+    if (steps) {
+      const work = forEachSkinnedVertexSteps(primitives, budget, (_, p) => visited.push([p.x, p.y]));
+      while (!work.next().done) {
+        most = Math.max(most, visited.length - last);
+        last = visited.length;
+      }
+      assert.ok(most <= 256 && visited.length - last <= 256, `${most} vertices in one step`);
+    } else forEachSkinnedVertex(primitives, budget, (_, p) => visited.push([p.x, p.y]));
+    return visited;
+  };
+  for (const budget of [900, 5000, 100000]) assert.deepEqual(scan(budget, true), scan(budget, false));
+
+  const casts = [syntheticHumanoid(), syntheticHumanoid({ pose: "A", size: 1.4, chest: false })].map((h) => [h.bones, [h.mesh], h.root, { maxVertices: 500 }] as const);
+  const whole = casts.map((of) => buildRagdollSpec(...of)), stepped: unknown[] = [];
+  const works = casts.map((of) => buildRagdollSpecSteps(...of));
+  for (let turns = 0; stepped.filter(Boolean).length < works.length; turns++) works.forEach((work, i) => {
+    if (stepped[i]) return;
+    const next = work.next();
+    if (next.done) {
+      assert.ok(turns > 15, `${turns} steps`);
+      stepped[i] = next.value;
+    }
+  });
+  assert.deepEqual(stepped, whole);
 });

@@ -160,13 +160,30 @@ export interface BuildRagdollSpecOptions {
   maxVertices?: number;
 }
 
+/**
+ * Work in steps: a generator that yields where its caller may let something else run (a frame, input) before it goes on.
+ * The step functions here yield every millisecond or so of work; nothing they read may change until they are done.
+ */
+export type Steps<T> = Generator<void, T, void>;
+
+/** Runs `steps` to the end in one go. */
+function inOneGo<T>(steps: Steps<T>): T {
+  for (;;) {
+    const next = steps.next();
+    if (next.done) return next.value;
+  }
+}
+
+/** Vertices looked at in one step, and how many of them one skinned on the CPU costs. */
+const VERTICES_PER_STEP = 8192, SKINNING = 32;
+
 type SkinAttribute = THREE.BufferAttribute | THREE.InterleavedBufferAttribute;
 type DominantSkin = { indexVersion: number; weightVersion: number; bones: Uint32Array };
 
 /** Geometry and skeleton identity do not identify a skin. Primitives can
  * share the same two accessors and a fit can edit either one in place. */
 const dominantCache = new WeakMap<SkinAttribute, WeakMap<SkinAttribute, DominantSkin>>();
-function dominantBones(si: SkinAttribute, sw: SkinAttribute): Uint32Array {
+function* dominantBones(si: SkinAttribute, sw: SkinAttribute): Steps<Uint32Array> {
   const indexVersion = "isInterleavedBufferAttribute" in si ? si.data.version : si.version;
   const weightVersion = "isInterleavedBufferAttribute" in sw ? sw.data.version : sw.version;
   let weights = dominantCache.get(si);
@@ -174,6 +191,7 @@ function dominantBones(si: SkinAttribute, sw: SkinAttribute): Uint32Array {
   if (cached && cached.indexVersion === indexVersion && cached.weightVersion === weightVersion && cached.bones.length === si.count) return cached.bones;
   const out = new Uint32Array(si.count);
   for (let i = 0; i < si.count; i++) {
+    if (i % VERTICES_PER_STEP === VERTICES_PER_STEP - 1) yield;
     let best = 0;
     let bestWeight = -1;
     for (let k = 0; k < 4; k++) {
@@ -271,8 +289,18 @@ export function forEachSkinnedVertex(
   meshes: readonly THREE.SkinnedMesh[],
   maxVertices: number,
   visit: (bone: THREE.Bone, world: THREE.Vector3) => void,
-  accept: (bone: THREE.Bone) => boolean = () => true
+  accept?: (bone: THREE.Bone) => boolean
 ): number {
+  return inOneGo(forEachSkinnedVertexSteps(meshes, maxVertices, visit, accept));
+}
+
+/** forEachSkinnedVertex in steps. */
+export function* forEachSkinnedVertexSteps(
+  meshes: readonly THREE.SkinnedMesh[],
+  maxVertices: number,
+  visit: (bone: THREE.Bone, world: THREE.Vector3) => void,
+  accept: (bone: THREE.Bone) => boolean = () => true
+): Steps<number> {
   if (maxVertices === 0) return Infinity;
   if (maxVertices !== Infinity && (!Number.isSafeInteger(maxVertices) || maxVertices < 0)) {
     throw new RangeError("maxVertices must be a nonnegative safe integer or Infinity");
@@ -286,6 +314,7 @@ export function forEachSkinnedVertex(
   const stride = Math.max(1, Math.ceil(total / maxVertices));
   const limits = sampleLimits(distinct, stride, maxVertices);
   const v = new THREE.Vector3();
+  let work = 0;
   for (let part = 0; part < distinct.length; part++) {
     const mesh = distinct[part]!;
     const limit = limits?.[part];
@@ -295,12 +324,16 @@ export function forEachSkinnedVertex(
     const sw = g.attributes.skinWeight;
     if (!si || !sw || !mesh.skeleton) continue;
     const count = g.attributes.position!.count;
-    const dominant = dominantBones(si, sw);
+    const dominant = yield* dominantBones(si, sw);
     const end = limit === 1 ? 1 : count;
     const samples = limit === undefined ? 0 : Math.ceil(count / stride);
     const drop = limit === undefined ? 0 : samples - limit;
     let skip = 0;
     for (let i = 0; i < end; i += stride) {
+      if (++work > VERTICES_PER_STEP) {
+        work = 0;
+        yield;
+      }
       // Distribute omissions over the interior of the original grid.
       if (drop && i > 0 && i + stride < count) {
         skip += drop;
@@ -314,6 +347,7 @@ export function forEachSkinnedVertex(
       if (!bone || !accept(bone)) continue;
       mesh.getVertexPosition(i, v);
       visit(bone, v.applyMatrix4(mesh.matrixWorld));
+      work += SKINNING;
     }
   }
   return stride;
@@ -432,6 +466,19 @@ export function buildRagdollSpec(
   root: THREE.Object3D,
   options: BuildRagdollSpecOptions = {}
 ): RagdollSpec {
+  return inOneGo(buildRagdollSpecSteps(humanBones, meshes, root, options));
+}
+
+/**
+ * buildRagdollSpec in steps, for a caller that must not hold its thread (a character loading beside one on show): one per
+ * body, and as many as the skin takes to read.
+ */
+export function* buildRagdollSpecSteps(
+  humanBones: ReadonlyMap<string, THREE.Object3D>,
+  meshes: readonly THREE.SkinnedMesh[],
+  root: THREE.Object3D,
+  options: BuildRagdollSpecOptions = {}
+): Steps<RagdollSpec> {
   const missing = REQUIRED_BONES.filter((bone) => !humanBones.has(bone));
   if (missing.length) throw new RagdollSpecError(`missing humanoid bones ${missing.join(", ")}`);
   const has = (bone: string) => humanBones.has(bone);
@@ -491,7 +538,7 @@ export function buildRagdollSpec(
     const bucket = pts[owner.body]!;
     (owner.strict ? bucket.strict : bucket.loose).push(v.x, v.y, v.z);
   };
-  const stride = forEachSkinnedVertex(meshes, maxVertices, visit);
+  const stride = yield* forEachSkinnedVertexSteps(meshes, maxVertices, visit);
   // A sample leaves a slim limb of a dense model a handful of vertices in a third of its length: such a limb's own skin
   // is read again, LIMB_CLOSER times as closely.
   const sparse = new Set<number>();
@@ -502,7 +549,7 @@ export function buildRagdollSpec(
       pts[i]!.strict.length = 0;
       sparse.add(i);
     });
-    if (sparse.size) closer = forEachSkinnedVertex(meshes, LIMB_CLOSER * maxVertices, visit, (bone) => {
+    if (sparse.size) closer = yield* forEachSkinnedVertexSteps(meshes, LIMB_CLOSER * maxVertices, visit, (bone) => {
       const owner = ownerOf(bone);
       return owner.strict && sparse.has(owner.body);
     });
@@ -521,7 +568,9 @@ export function buildRagdollSpec(
 
   const s16 = height / 1.6;
   let crownY = -Infinity;
-  const bodies: RagdollBody[] = rows.map((row, i) => {
+  const bodies: RagdollBody[] = [];
+  for (const [i, row] of rows.entries()) {
+    yield;
     const pos = boneP(row.bone);
     const quat = boneQ(row.bone);
     const inv = quat.clone().invert();
@@ -647,8 +696,9 @@ export function buildRagdollSpec(
       c1 = toLocal(pos.clone().addScaledVector(UP, Math.min(0.5 * radius, Math.max(0, headC.y - pos.y))));
     }
     const share = row.name === "spine" && !rows.some((r) => r.name === "chest") ? DE_LEVA.spine! + DE_LEVA.chest! : DE_LEVA[row.name.replace(/[LR]$/, "")]!;
-    return { name: row.name, bone: row.bone, kind: row.kind, side: row.side, fold: row.fold.filter(has), parentIndex: -1, position: pos, quaternion: quat, c1, c2, radius, massShare: share, points: P.length, notes };
-  });
+    bodies.push({ name: row.name, bone: row.bone, kind: row.kind, side: row.side, fold: row.fold.filter(has), parentIndex: -1, position: pos, quaternion: quat, c1, c2, radius, massShare: share, points: P.length, notes });
+  }
+  yield;
   const shareSum = bodies.reduce((sum, b) => sum + b.massShare, 0);
   for (const b of bodies) b.massShare /= shareSum;
   for (const b of bodies) {
