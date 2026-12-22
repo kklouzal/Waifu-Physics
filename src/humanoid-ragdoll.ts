@@ -153,7 +153,10 @@ export class RagdollSpecError extends Error {
 }
 
 export interface BuildRagdollSpecOptions {
-  /** At most this many skinned vertices are scanned (evenly strided); default 120000. */
+  /**
+   * At most this many skinned vertices are scanned (evenly strided); default 120000. A limb left with few of its own is
+   * scanned again more closely: at most 15360 more in all.
+   */
   maxVertices?: number;
 }
 
@@ -260,7 +263,7 @@ function sameSkinnedVertices(a: THREE.SkinnedMesh, b: THREE.SkinnedMesh): boolea
  * Calls `visit` with the dominant bone (largest skin weight) and world rest position of skinned vertices of
  * `meshes`, evenly strided so that at most `maxVertices` are visited in total, whose dominant bone `accept`s (default:
  * all; the stride is over every vertex either way). Meshes that are the same vertices (sameSkinnedVertices: a glTF
- * mesh's primitives) are scanned once. The vector is reused.
+ * mesh's primitives) are scanned once. The vector is reused. Returns the stride: one vertex of how many it looked at.
  * Use a nonnegative whole number, or Infinity for an uncapped scan. Zero visits nothing.
  * Publish in-place changes to either skin attribute with Three's needsUpdate before scanning.
  */
@@ -269,8 +272,8 @@ export function forEachSkinnedVertex(
   maxVertices: number,
   visit: (bone: THREE.Bone, world: THREE.Vector3) => void,
   accept: (bone: THREE.Bone) => boolean = () => true
-): void {
-  if (maxVertices === 0) return;
+): number {
+  if (maxVertices === 0) return Infinity;
   if (maxVertices !== Infinity && (!Number.isSafeInteger(maxVertices) || maxVertices < 0)) {
     throw new RangeError("maxVertices must be a nonnegative safe integer or Infinity");
   }
@@ -313,6 +316,7 @@ export function forEachSkinnedVertex(
       visit(bone, v.applyMatrix4(mesh.matrixWorld));
     }
   }
+  return stride;
 }
 
 /** Fit several quantiles of the same sample without copying and sorting it again. */
@@ -330,6 +334,8 @@ function mid(values: Float64Array, p: number): number {
   return (pct(values, p) + pct(values, 1 - p)) / 2;
 }
 
+/** A limb with fewer sampled vertices of its own than the first is read again, as many times as closely as the second. */
+const LIMB_SAMPLE = 240, LIMB_CLOSER = 8;
 /** Directions round a limb that count the same in limbMiddle, however many vertices each has. */
 const LIMB_SECTORS = 12;
 /** Pull of limbMiddle toward the bone line, against the spread of the skin: keeps a fit to nearly straight skin sane. */
@@ -477,16 +483,37 @@ export function buildRagdollSpec(
 
   // Skinned rest-pose vertices by dominant bone (root units).
   const pts = rows.map(() => ({ strict: [] as number[], loose: [] as number[] }));
-  forEachSkinnedVertex(meshes, options.maxVertices ?? 120000, (bone, v) => {
+  const maxVertices = options.maxVertices ?? 120000;
+  const visit = (bone: THREE.Bone, v: THREE.Vector3) => {
     const owner = ownerOf(bone);
     if (owner.body < 0) return;
     v.applyMatrix4(toRoot);
     const bucket = pts[owner.body]!;
     (owner.strict ? bucket.strict : bucket.loose).push(v.x, v.y, v.z);
-  });
-  const pointsOf = (i: number, min = 60): THREE.Vector3[] => {
+  };
+  const stride = forEachSkinnedVertex(meshes, maxVertices, visit);
+  // A sample leaves a slim limb of a dense model a handful of vertices in a third of its length: such a limb's own skin
+  // is read again, LIMB_CLOSER times as closely.
+  const sparse = new Set<number>();
+  let closer = stride;
+  if (stride > 1 && maxVertices > 0) {
+    rows.forEach((row, i) => {
+      if (row.kind !== "limb" || pts[i]!.strict.length / 3 >= LIMB_SAMPLE) return;
+      pts[i]!.strict.length = 0;
+      sparse.add(i);
+    });
+    if (sparse.size) closer = forEachSkinnedVertex(meshes, LIMB_CLOSER * maxVertices, visit, (bone) => {
+      const owner = ownerOf(bone);
+      return owner.strict && sparse.has(owner.body);
+    });
+  }
+  // A body with little skin of its own (60 vertices of all, fewer of a sample) counts what hangs from it too: twist
+  // helpers carry a forearm's skin in some rigs. Held to 60 of a sample, the thighs of a dense model took in the skirt
+  // hung from them and came out twice as thick.
+  const min = (i: number) => Math.max(8, 60 / (sparse.has(i) ? closer : stride));
+  const pointsOf = (i: number): THREE.Vector3[] => {
     const bucket = pts[i]!;
-    const p = bucket.strict.length / 3 >= min ? bucket.strict : bucket.strict.concat(bucket.loose);
+    const p = bucket.strict.length / 3 >= min(i) ? bucket.strict : bucket.strict.concat(bucket.loose);
     const out: THREE.Vector3[] = [];
     for (let k = 0; k < p.length; k += 3) out.push(new THREE.Vector3(p[k], p[k + 1], p[k + 2]));
     return out;
@@ -585,7 +612,7 @@ export function buildRagdollSpec(
       c2 = toLocal(pos.clone().addScaledVector(dir, Math.max(len - radius, radius * 1.2)));
     } else if (row.kind === "foot") {
       // A base meant to be worn with boots may have no foot vertices: a bone-proportioned default foot.
-      const FP = P.length >= 20 ? P : null;
+      const FP = P.length >= Math.min(20, min(i)) ? P : null;
       if (!FP) notes.push("no-foot-verts");
       const fwd = sorted(FP ? FP.map((p) => p.dot(F)) : [pos.dot(F) - 0.03 * height, pos.dot(F) + 0.13 * height]);
       const lat = sorted(FP ? FP.map((p) => p.dot(L)) : [pos.dot(L) - 0.03 * height, pos.dot(L) + 0.03 * height]);

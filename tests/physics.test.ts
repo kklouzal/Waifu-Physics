@@ -208,6 +208,58 @@ test("a limb's capsule runs through the middle of its skin, and where that is cu
   assert.ok(radius > 0.04 && radius < 0.07, `${radius} m thick`);
 });
 
+test("a thigh's capsule does not take in the skirt hung from it, however few of a dense model's vertices are looked at", () => {
+  const h = syntheticHumanoid();
+  const hip = h.bones.get("leftUpperLeg")!, at = hip.getWorldPosition(new THREE.Vector3());
+  const hem = Object.assign(new THREE.Bone(), { name: "hem" });
+  hip.add(hem);
+  hem.updateMatrixWorld(true);
+  const points: number[] = [];
+  for (let down = 0.02; down < 0.4; down += 0.01) for (let i = 0; i < 24; i++) points.push(at.x + 0.2 * Math.cos((i * Math.PI) / 12), at.y - down, at.z + 0.2 * Math.sin((i * Math.PI) / 12));
+  const count = points.length / 3;
+  const skirt = new THREE.SkinnedMesh(new THREE.BufferGeometry()
+    .setAttribute("position", new THREE.Float32BufferAttribute(points, 3))
+    .setAttribute("skinIndex", new THREE.Uint16BufferAttribute(new Uint16Array(4 * count), 4))
+    .setAttribute("skinWeight", new THREE.Float32BufferAttribute(Array.from({ length: 4 * count }, (_, i) => (i % 4 ? 0 : 1)), 4)));
+  skirt.bind(new THREE.Skeleton([hem]), new THREE.Matrix4());
+  const thigh = (maxVertices?: number) => {
+    const spec = buildRagdollSpec(h.bones, [h.mesh, skirt], h.root, maxVertices ? { maxVertices } : {});
+    return spec.bodies[spec.index.get("upperLegL")!]!.radius;
+  };
+  const all = thigh(), total = h.mesh.geometry.attributes.position!.count + count;
+  for (const every of [2, 4, 6]) assert.ok(Math.abs(thigh(Math.ceil(total / every)) - all) < 0.005, `every ${every}: ${thigh(Math.ceil(total / every))} for ${all}`);
+});
+
+test("a limb's capsule is the same however many other vertices a model has", () => {
+  const h = syntheticHumanoid(), { position, skinIndex } = h.mesh.geometry.attributes as Record<string, THREE.BufferAttribute>;
+  const bone = h.mesh.skeleton.bones.findIndex((b) => b.name === "leftUpperLeg");
+  for (let i = 0; i < position!.count; i++) if (skinIndex!.getX(i) === bone) position!.setX(i, position!.getX(i) + 0.03);
+  // Hair of 20000 vertices on the head: of a sample of 2000 the thigh has 9.
+  const hair = new THREE.SkinnedMesh(new THREE.BufferGeometry()
+    .setAttribute("position", new THREE.Float32BufferAttribute(new Float32Array(60000).fill(1), 3))
+    .setAttribute("skinIndex", new THREE.Uint16BufferAttribute(new Uint16Array(80000), 4))
+    .setAttribute("skinWeight", new THREE.Float32BufferAttribute(Array.from({ length: 80000 }, (_, i) => (i % 4 ? 0 : 1)), 4)));
+  hair.bind(new THREE.Skeleton([h.bones.get("head") as THREE.Bone]), new THREE.Matrix4());
+  const thigh = (maxVertices: number) => {
+    const spec = buildRagdollSpec(h.bones, [h.mesh, hair], h.root, { maxVertices });
+    return spec.bodies[spec.index.get("upperLegL")!]!;
+  };
+  const all = thigh(100000), few = thigh(2000);
+  assert.ok(few.c1.distanceTo(all.c1) < 0.002 && few.c2.distanceTo(all.c2) < 0.002, `${few.c1.distanceTo(all.c1)}, ${few.c2.distanceTo(all.c2)} m from ${few.points}`);
+});
+
+test("a foot is fitted to its own vertices, however few of a dense model's are looked at", () => {
+  const h = syntheticHumanoid({ toes: false }), total = h.mesh.geometry.attributes.position!.count;
+  const foot = (every: number) => {
+    const spec = buildRagdollSpec(h.bones, [h.mesh], h.root, { maxVertices: Math.ceil(total / every) });
+    return spec.bodies[spec.index.get("footL")!]!;
+  };
+  const all = foot(1), few = foot(7);
+  assert.ok(few.points < 20 && few.notes.length === 0, `${few.points} vertices: ${few.notes.join()}`);
+  // The default foot's ends are 50 and 44 mm away.
+  assert.ok(few.c1.distanceTo(all.c1) < 0.02 && few.c2.distanceTo(all.c2) < 0.02, `${few.c1.distanceTo(all.c1)}, ${few.c2.distanceTo(all.c2)} m`);
+});
+
 test("spec: frames orthonormal, hinge limits include straight, shares sum to 1, T and A poses agree", () => {
   const t = rig({ pose: "T" }).spec;
   const a = rig({ pose: "A" }).spec;
