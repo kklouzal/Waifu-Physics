@@ -185,14 +185,14 @@ test("a light helper link carrying a heavy one: its mass and inertia are floored
 });
 
 /** A hanging 3-link chain and a kinematic capsule collider on its own bone (category 16). */
-function hangingWithCollider(e: PhysicsEngine, colliderAt: THREE.Vector3, linkRadius = 0.01, over: Partial<ChainLinkParams> = {}) {
+function hangingWithCollider(e: PhysicsEngine, colliderAt: THREE.Vector3, linkRadius = 0.01, over: Partial<ChainLinkParams> = {}, soft = false) {
   const w = world(e, 16);
   const c = chain(3, 0.06, [0, -1, 0]);
   const holder = new THREE.Object3D();
   holder.position.copy(colliderAt);
   c.root.add(holder);
   c.root.updateMatrixWorld(true);
-  const collider = { bone: holder, c1: new THREE.Vector3(0, 0, -0.1), c2: new THREE.Vector3(0, 0, 0.1), radius: 0.04, category: 16, mask: 8 };
+  const collider = { bone: holder, c1: new THREE.Vector3(0, 0, -0.1), c2: new THREE.Vector3(0, 0, 0.1), radius: 0.04, category: 16, mask: 8, soft };
   const rig = new ChainRig(w, [{ parent: c.root, bones: c.bones, restLocal: c.bones.map((b) => b.quaternion.clone()), tail: c.tail, links: c.bones.map(() => params({ mask: 1 | 16, radius: linkRadius, ...over })) }], [collider], [], { maxHertz: 120 });
   return { w, c, holder, rig };
 }
@@ -242,6 +242,16 @@ test("contacts: a stiff chain pressed into a collider (a skirt held in its shape
   assert.ok(pressed.rig.projected > 0, "turned out after steps");
   pressed.rig.dispose();
   pressed.w.dispose();
+  // A soft one (an arm among cloth) pushes it aside too, by the contact alone.
+  const pushed = hangingWithCollider(e, new THREE.Vector3(0.12, -0.13, 0), 0.01, { sag: 0.2, zeta: 0.5 }, true);
+  for (let i = 0; i < 180; i++) {
+    pushed.holder.position.x = Math.max(0.035, 0.12 - i * 0.002);
+    step(pushed.rig, pushed.w, pushed.c.root);
+  }
+  assert.ok(pushed.rig.metrics().deviationMax > 0.03, `pushed aside: ${pushed.rig.metrics().deviationMax} rad`);
+  assert.equal(pushed.rig.projected, 0, "never turned out");
+  pushed.rig.dispose();
+  pushed.w.dispose();
 });
 
 test("a chain branching off a link (a VRM 0.x branch) is jointed to it: the link carries it and the tree holds its shape", async () => {

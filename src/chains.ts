@@ -209,7 +209,7 @@ export class ChainSet {
     return checkCode("chains ignoreOwn", this.live().call("rd_chains_ignore_own", this.handle, link, other));
   }
 
-  /** Marks collider driver `other` as resting against link `link` at build: `project` leaves that pair to the contact. */
+  /** `project` leaves link `link` and collider driver `other` to the contact (it rested there as built, or pushes softly). */
   softOwn(link: number, other: number): void {
     checkCode("chains softOwn", this.live().call("rd_chains_soft_own", this.handle, link, other));
   }

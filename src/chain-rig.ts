@@ -123,6 +123,11 @@ export interface ChainColliderDef {
   category: number;
   mask: number;
   friction?: number;
+  /**
+   * It pushes links by the soft contact alone, they are never turned out of it after a step (postStep). For a part that
+   * moves among cloth (an arm, a hand): turned out again and again, a panel caught on its round side was swung by it.
+   */
+  soft?: boolean;
 }
 
 export interface ChainPairDef {
@@ -256,6 +261,7 @@ interface DriverRec {
   c2: THREE.Vector3 | null;
   radius: number;
   category: number;
+  soft: boolean;
 }
 
 const v1 = new THREE.Vector3();
@@ -455,12 +461,12 @@ export class ChainRig {
     for (const [ci, chain] of chains.entries()) {
       if (!anchorLink[ci] && !anchorOf.has(chain.parent)) {
         anchorOf.set(chain.parent, this.drivers.length);
-        this.drivers.push({ bone: chain.parent, c1: null, c2: null, radius: 0, category: 0 });
+        this.drivers.push({ bone: chain.parent, c1: null, c2: null, radius: 0, category: 0, soft: false });
       }
     }
     this.firstCollider = this.drivers.length;
     this.colliderCount = colliders.length;
-    for (const c of colliders) this.drivers.push({ bone: c.bone, c1: c.c1, c2: c.c2, radius: c.radius, category: c.category });
+    for (const c of colliders) this.drivers.push({ bone: c.bone, c1: c.c1, c2: c.c2, radius: c.radius, category: c.category, soft: c.soft ?? false });
     const linkCount = chains.reduce((n, c) => n + c.bones.length, 0);
     const ignores = chains.reduce((n, c) => n + c.links.reduce((m, l) => m + (l.ignore?.length ?? 0) + (l.ignoreColliders?.length ?? 0), 0), 0);
     this.set = new ChainSet(world, this.drivers.length + linkCount, pairs.length + ignores, options.softContact ?? false);
@@ -721,14 +727,18 @@ export class ChainRig {
         if (!(collider >= 0 && collider < this.colliderCount)) throw new Error(`chain rig: ${bone.name} ignores collider ${collider} of ${this.colliderCount}`);
         this.set.ignoreOwn(body, this.firstCollider + collider);
       }
-      // Colliders it meets that it already rests against as built (a skirt panel over a thigh): part of its styled shape,
-      // left to the soft contact by ChainSet.project.
+      // Colliders it meets that it already rests against as built (a skirt panel over a thigh: part of its styled shape),
+      // and the soft ones, are left to the soft contact by ChainSet.project.
       bone.matrixWorld.decompose(v3, q2, s1);
       const la = v1.copy(c1).applyQuaternion(q2).add(v3).clone();
       const lb = v2.copy(c2).applyQuaternion(q2).add(v3).clone();
       for (let k = 0; k < this.colliderCount; k++) {
         const d = this.drivers[this.firstCollider + k]!;
         if (!d.c1 || !d.c2 || (d.category & p.mask) === 0 || p.ignoreColliders?.includes(k)) continue;
+        if (d.soft) {
+          this.set.softOwn(body, this.firstCollider + k);
+          continue;
+        }
         const sc = worldScale(d.bone);
         d.bone.matrixWorld.decompose(v3, q3, s1);
         const ca = d.c1.clone().multiplyScalar(sc).applyQuaternion(q3).add(v3);
