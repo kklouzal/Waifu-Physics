@@ -330,6 +330,80 @@ function mid(values: Float64Array, p: number): number {
   return (pct(values, p) + pct(values, 1 - p)) / 2;
 }
 
+/** Directions round a limb that count the same in limbMiddle, however many vertices each has. */
+const LIMB_SECTORS = 12;
+/** Pull of limbMiddle toward the bone line, against the spread of the skin: keeps a fit to nearly straight skin sane. */
+const LIMB_PULL = 0.02;
+/** Widest angle without any skin up to which a cross-section shows its middle, and from which it shows none (rad). */
+const LIMB_OPEN = [(140 * Math.PI) / 180, (200 * Math.PI) / 180] as const;
+/** How far off the bone line, in its own radii, what is found is still the limb, and from where it is something beside it. */
+const LIMB_BESIDE = [1, 1.5] as const;
+/** Vertices of a cross-section up to which it shows no middle, and from which it does. */
+const LIMB_VERTICES = [4, 8] as const;
+const limbSector = (x: number, y: number) => Math.floor((Math.atan2(y, x) / (2 * Math.PI) + 1) * LIMB_SECTORS) % LIMB_SECTORS;
+
+/**
+ * The middle of a limb's cross-section, as [x, y] from the bone line, how far its skin shows it (0-1), and how far what
+ * was found is not the limb but something beside it (0-1). `section` holds the skin's vertices (x, y, x, y ...). It is
+ * the centre of the circle through them, every direction round it counting the same: dense vertices on one side (a
+ * pleat, a pocket, a knee) do not pull it there. Skin missing on a whole side (cut away under clothes) shows no middle;
+ * the mean of what is left lay up to 5 cm off the limb. Nor does a ring the bone does not run through: a holster on a
+ * thigh whose own skin is cut away.
+ */
+export function limbMiddle(section: readonly number[]): [x: number, y: number, shown: number, beside: number] {
+  const length = section.length;
+  const vertices = THREE.MathUtils.clamp((length / 2 - LIMB_VERTICES[0]) / (LIMB_VERTICES[1] - LIMB_VERTICES[0]), 0, 1);
+  if (vertices === 0) return [0, 0, 0, 0];
+  let x = 0, y = 0;
+  for (let i = 0; i < length; i += 2) {
+    x += (2 * section[i]!) / length;
+    y += (2 * section[i + 1]!) / length;
+  }
+  const counts = new Uint32Array(LIMB_SECTORS);
+  // The circle by least squares (2 cx px + 2 cy py + const = px^2 + py^2), its directions seen from the last centre,
+  // until that moves by less than a thousandth of the limb's thickness (in whatever units the model has).
+  for (let step = 0; step < 6; step++) {
+    counts.fill(0);
+    for (let i = 0; i < length; i += 2) counts[limbSector(section[i]! - x, section[i + 1]! - y)]!++;
+    let sum = 0, mx = 0, my = 0, mz = 0, xx = 0, xy = 0, yy = 0, xz = 0, yz = 0;
+    for (let i = 0; i < length; i += 2) {
+      const px = section[i]!, py = section[i + 1]!, pz = px * px + py * py, weight = 1 / counts[limbSector(px - x, py - y)]!;
+      sum += weight;
+      mx += weight * px;
+      my += weight * py;
+      mz += weight * pz;
+      xx += weight * px * px;
+      xy += weight * px * py;
+      yy += weight * py * py;
+      xz += weight * px * pz;
+      yz += weight * py * pz;
+    }
+    xx -= (mx * mx) / sum;
+    xy -= (mx * my) / sum;
+    yy -= (my * my) / sum;
+    xz -= (mx * mz) / sum;
+    yz -= (my * mz) / sum;
+    const pull = LIMB_PULL * (xx + yy), d = (xx + pull) * (yy + pull) - xy * xy;
+    if (!(d > 0)) return [0, 0, 0, 0];
+    const nx = ((yy + pull) * xz - xy * yz) / (2 * d), ny = ((xx + pull) * yz - xy * xz) / (2 * d), moved = (nx - x) ** 2 + (ny - y) ** 2;
+    x = nx;
+    y = ny;
+    if (moved * sum < 1e-6 * (xx + yy)) break;
+  }
+  const angles = new Float64Array(length / 2);
+  let spread = 0;
+  for (let i = 0; i < length; i += 2) {
+    const px = section[i]! - x, py = section[i + 1]! - y;
+    angles[i / 2] = Math.atan2(py, px);
+    spread += (2 * (px * px + py * py)) / length;
+  }
+  angles.sort();
+  let open = angles[0]! + 2 * Math.PI - angles.at(-1)!;
+  for (let i = 1; i < angles.length; i++) open = Math.max(open, angles[i]! - angles[i - 1]!);
+  const beside = THREE.MathUtils.smoothstep(Math.hypot(x, y) / Math.sqrt(spread), ...LIMB_BESIDE);
+  return [x, y, vertices * (1 - THREE.MathUtils.smoothstep(open, ...LIMB_OPEN)) * (1 - beside), beside];
+}
+
 function frameQuat(z: THREE.Vector3, xHint: THREE.Vector3): THREE.Quaternion {
   const x = xHint.clone().addScaledVector(z, -xHint.dot(z));
   if (x.lengthSq() < 1e-6) x.set(1, 0, 0).addScaledVector(z, -z.x);
@@ -452,45 +526,36 @@ export function buildRagdollSpec(
       const dir = end.clone().sub(pos);
       const len = dir.length();
       dir.normalize();
-      // The axis runs through the limb's cross-section centroids (near and far thirds), not along the bone line,
-      // which sits off centre in many rigs; the radius is the median skin distance from that axis.
-      const offset = (lo: number, hi: number) => {
-        const sum = new THREE.Vector3();
-        let n = 0;
-        for (const p of P) {
-          const rel = p.clone().sub(pos);
-          const t = rel.dot(dir) / len;
-          if (t > lo && t < hi) {
-            sum.add(rel.addScaledVector(dir, -rel.dot(dir)));
-            n++;
-          }
-        }
-        return n >= 12 ? sum.multiplyScalar(1 / n) : new THREE.Vector3();
-      };
-      const o1 = offset(0.15, 0.45);
-      const o2 = offset(0.55, 0.85);
-      const along = (o: THREE.Vector3, q: THREE.Vector3) => (t: number) => pos.clone().addScaledVector(dir, t * len).add(o.clone().lerp(q, (t - 0.3) / 0.4));
-      const distances = (axisAt: (t: number) => THREE.Vector3) => {
-        const d: number[] = [];
-        for (const p of P) {
-          const t = p.clone().sub(pos).dot(dir) / len;
-          if (t > 0.2 && t < 0.8) d.push(p.distanceTo(axisAt(t)));
-        }
-        return sorted(d);
-      };
-      // The centroid axis is kept where it fits a cylinder better than the bone line (a smaller interquartile spread
-      // of the skin distances): loose sleeves or a lopsided cross-section can pull a centroid off the limb.
-      const zero = new THREE.Vector3();
-      const boneLine = along(zero, zero);
-      const centred = along(o1, o2);
-      const spread = (d: Float64Array) => pct(d, 0.75) - pct(d, 0.25);
-      const dBone = distances(boneLine);
-      const dCentred = distances(centred);
-      const useCentred = spread(dCentred) < spread(dBone);
-      const axisAt = useCentred ? centred : boneLine;
-      const d = useCentred ? dCentred : dBone;
-      if (useCentred) notes.push("centroid-axis");
-      radius = THREE.MathUtils.clamp(pct(d, 0.5), 0.015 * s16, 0.3 * len);
+      // The axis runs through the middle of the limb's cross-section (near and far thirds, limbMiddle), not along the bone
+      // line, which sits off centre in many rigs; the radius is the median skin distance from that axis (a default as far
+      // as all there is lies beside the limb). A third whose skin does not show its middle takes the other's, and the bone
+      // line when neither does.
+      const u = new THREE.Vector3().crossVectors(dir, Math.abs(dir.y) < 0.9 ? UP : F).normalize();
+      const w = new THREE.Vector3().crossVectors(dir, u);
+      /** The skin off the bone line (x along u, y along w): the near third, the far third, and all between with its place along the limb. */
+      const nearSkin: number[] = [], farSkin: number[] = [], skin: number[] = [];
+      for (const p of P) {
+        const px = p.x - pos.x, py = p.y - pos.y, pz = p.z - pos.z, t = (px * dir.x + py * dir.y + pz * dir.z) / len;
+        if (!(t > 0.15 && t < 0.85)) continue;
+        const x = px * u.x + py * u.y + pz * u.z, y = px * w.x + py * w.y + pz * w.z;
+        if (t < 0.45) nearSkin.push(x, y);
+        else if (t > 0.55) farSkin.push(x, y);
+        if (t > 0.2 && t < 0.8) skin.push(t, x, y);
+      }
+      const near = limbMiddle(nearSkin), far = limbMiddle(farSkin);
+      const nearRest = (1 - near[2]) * far[2], farRest = (1 - far[2]) * near[2];
+      const nearX = near[2] * near[0] + nearRest * far[0], nearY = near[2] * near[1] + nearRest * far[1];
+      const farX = far[2] * far[0] + farRest * near[0], farY = far[2] * far[1] + farRest * near[1];
+      const across = (from: number, to: number, t: number) => from + ((to - from) * (t - 0.3)) / 0.4;
+      const axisAt = (t: number) => pos.clone().addScaledVector(dir, t * len).addScaledVector(u, across(nearX, farX, t)).addScaledVector(w, across(nearY, farY, t));
+      const d = new Float64Array(skin.length / 3);
+      for (let i = 0; i < d.length; i++) {
+        const t = skin[3 * i]!;
+        d[i] = Math.hypot(skin[3 * i + 1]! - across(nearX, farX, t), skin[3 * i + 2]! - across(nearY, farY, t));
+      }
+      d.sort();
+      const beside = (near[3] * nearSkin.length + far[3] * farSkin.length) / Math.max(1, nearSkin.length + farSkin.length);
+      radius = THREE.MathUtils.clamp(THREE.MathUtils.lerp(pct(d, 0.5), 0.12 * len, beside), 0.015 * s16, 0.3 * len);
       if (!Number.isFinite(radius)) {
         radius = 0.12 * len;
         notes.push("no-verts");

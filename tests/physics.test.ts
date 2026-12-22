@@ -18,6 +18,7 @@ import {
   withFootSole,
   type PhysicsEngine
 } from "../src/index.js";
+import { limbMiddle } from "../src/humanoid-ragdoll.js";
 import { syntheticHumanoid, type SyntheticOptions } from "./synthetic-humanoid.js";
 
 const wasm = (name: string) => readFile(new URL(`../wasm/${name}`, import.meta.url));
@@ -129,6 +130,82 @@ test("spec: 16 bodies and 15 joints on a full rig; 15/14 without a chest; fallba
   const missing = syntheticHumanoid();
   missing.bones.delete("leftFoot");
   assert.throws(() => buildRagdollSpec(missing.bones, [missing.mesh], missing.root), RagdollSpecError);
+});
+
+/** A ring of skin of 80 mm radius round (x, y) mm, a vertex every `step` degrees from `from` to `to`, `dense` more of them on its front quarter; metres. */
+function ring(x: number, y: number, { from = 0, to = 360, step = 10, dense = 0 } = {}): number[] {
+  const at = (deg: number) => [(x + 80 * Math.cos((deg * Math.PI) / 180)) / 1000, (y + 80 * Math.sin((deg * Math.PI) / 180)) / 1000];
+  const out: number[] = [];
+  for (let deg = from; deg < to; deg += step) out.push(...at(deg));
+  for (let i = 0; i < dense; i++) out.push(...at((90 * i) / dense));
+  return out;
+}
+
+test("limbMiddle: an off-centre ring's own middle, whatever is dense on one side; no answer for skin on one side only; no jump between", () => {
+  const off = (section: number[], x: number, y: number) => {
+    const [mx, my, shown] = limbMiddle(section);
+    return Math.hypot(1000 * mx * shown - x, 1000 * my * shown - y);
+  };
+  for (const x of [10, 20, 30]) {
+    assert.ok(off(ring(x, 0), x, 0) < 1.5, `${x} mm: ${off(ring(x, 0), x, 0)} off`);
+    assert.ok(off(ring(x, 0, { dense: 200 }), x, 0) < 3, `dense, ${x} mm: ${off(ring(x, 0, { dense: 200 }), x, 0)} off`);
+  }
+  assert.ok(off(ring(-15, 25, { step: 40 }), -15, 25) < 2, "nine vertices in all");
+  assert.equal(limbMiddle(ring(20, 0, { to: 130 }))[2], 0, "one side only");
+  assert.equal(limbMiddle([])[2], 0);
+  assert.deepEqual([60, 80, 130].map((x) => limbMiddle(ring(x, 0)).slice(2)), [[1, 0], [1, 0], [0, 1]], "a ring the bone runs through, one it runs along the edge of, one beside it");
+  // The same shape in any units gets the same middle: the fit does not stop early on a small figure.
+  const uneven = ring(20, 10, { dense: 200 }).map((v, i) => (i % 2 ? 0.7 * v : v)), [x1, y1] = limbMiddle(uneven);
+  for (const k of [100, 0.1, 0.001]) {
+    const [x, y] = limbMiddle(uneven.map((v) => k * v));
+    assert.ok(1000 * Math.hypot(x / k - x1, y / k - y1) < 0.01, `in units of ${k}: ${1000 * Math.hypot(x / k - x1, y / k - y1)} mm off`);
+  }
+  // Ring by ring less skin, a vertex at a time: the answer goes over to the bone line in small steps.
+  let last = 20, largest = 0;
+  for (let to = 360; to >= 100; to -= 5) {
+    const [x, y, shown] = limbMiddle(ring(20, 0, { to, step: 5 })), middle = 1000 * Math.hypot(x, y) * shown;
+    largest = Math.max(largest, Math.abs(middle - last));
+    last = middle;
+  }
+  assert.ok(last === 0 && largest < 3, `a step of ${largest} mm`);
+});
+
+test("a limb's capsule runs through the middle of its skin, and where that is cut away on one side through the rest of the limb's", () => {
+  /** The left thigh's capsule ends off the bone line (m) with the skin round it changed by `change` (null: cut away). */
+  const thigh = (change: (at: THREE.Vector3, across: number, down: number) => THREE.Vector3 | null) => {
+    const h = syntheticHumanoid();
+    const { position, skinIndex, skinWeight } = h.mesh.geometry.attributes as Record<string, THREE.BufferAttribute>;
+    const bone = h.mesh.skeleton.bones.findIndex((b) => b.name === "leftUpperLeg"), hip = h.bones.get("leftUpperLeg")!.getWorldPosition(new THREE.Vector3());
+    const kept: number[][] = [[], [], []];
+    for (let i = 0; i < position!.count; i++) {
+      let at: THREE.Vector3 | null = new THREE.Vector3().fromBufferAttribute(position!, i);
+      if (skinIndex!.getX(i) === bone) at = change(at, at.x - hip.x, hip.y - at.y);
+      if (!at) continue;
+      kept[0]!.push(...at.toArray());
+      kept[1]!.push(skinIndex!.getX(i), 0, 0, 0);
+      kept[2]!.push(skinWeight!.getX(i), 0, 0, 0);
+    }
+    h.mesh.geometry = new THREE.BufferGeometry()
+      .setAttribute("position", new THREE.Float32BufferAttribute(kept[0]!, 3))
+      .setAttribute("skinIndex", new THREE.Uint16BufferAttribute(kept[1]!, 4))
+      .setAttribute("skinWeight", new THREE.Float32BufferAttribute(kept[2]!, 4));
+    const spec = buildRagdollSpec(h.bones, [h.mesh], h.root);
+    const body = spec.bodies[spec.index.get("upperLegL")!]!;
+    radius = body.radius;
+    return [body.c1, body.c2].map((c) => c.clone().applyQuaternion(body.quaternion)).map((c) => [c.x, c.z] as const);
+  };
+  let radius = 0;
+  const near = (ends: ReadonlyArray<readonly [number, number]>, x: number, z: number) => {
+    for (const end of ends) assert.ok(Math.hypot(end[0] - x, end[1] - z) < 0.004, `${end.map((v) => v.toFixed(3)).join(", ")} for ${x}, ${z}`);
+  };
+  const moved = new THREE.Vector3(0.02, 0, 0.03);
+  near(thigh((at) => at.add(moved)), 0.02, 0.03);
+  near(thigh((at, across, down) => (down < 0.2 && across < 0.03 ? null : at.add(moved))), 0.02, 0.03);
+  // Cut away on its inner side near the hip and on its outer side near the knee.
+  near(thigh((at, across, down) => ((down < 0.2 ? across > 0.03 : across < -0.03) ? at.add(moved) : null)), 0, 0);
+  // All cut away, and a holster beside it: neither through that nor as thick as it is far.
+  near(thigh((at, across) => at.setX(at.x - 0.6 * across + 0.14)), 0, 0);
+  assert.ok(radius > 0.04 && radius < 0.07, `${radius} m thick`);
 });
 
 test("spec: frames orthonormal, hinge limits include straight, shares sum to 1, T and A poses agree", () => {
