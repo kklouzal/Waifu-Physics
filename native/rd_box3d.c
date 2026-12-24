@@ -116,6 +116,65 @@ static int bodyOk( const rdWorld* w, int i )
 	return w != NULL && i >= 0 && i < w->bodyCount && w->bodyValid[i];
 }
 
+// Body slots [first, first + count) lie in the table (some may be free).
+static int rangeOk( const rdWorld* w, int first, int count )
+{
+	return w != NULL && first >= 0 && count >= 0 && first + count <= w->bodyCount;
+}
+
+// Slots [first, first + count) all hold a body.
+static int bodiesOk( const rdWorld* w, int first, int count )
+{
+	if ( !rangeOk( w, first, count ) )
+		return 0;
+	for ( int i = first; i < first + count; ++i )
+	{
+		if ( !w->bodyValid[i] )
+			return 0;
+	}
+	return 1;
+}
+
+// A body state is 13 floats: p, q xyzw, linear v, angular w. 0, or the error of the first value that is refused.
+static int checkState( const float* s )
+{
+	b3Transform t;
+	int err = readFrame( s, &t );
+	if ( err != 0 )
+		return err;
+	return allFinite( s + 7, 6 ) ? 0 : RD_ERR_NONFINITE;
+}
+
+// Puts a body into a state that checkState has passed.
+static void setState( b3BodyId id, const float* s )
+{
+	b3Transform t;
+	readFrame( s, &t );
+	b3Body_SetTransform( id, t.p, t.q );
+	b3Body_SetLinearVelocity( id, ( b3Vec3 ){ s[7], s[8], s[9] } );
+	b3Body_SetAngularVelocity( id, ( b3Vec3 ){ s[10], s[11], s[12] } );
+}
+
+static void writeState( b3BodyId id, float* o )
+{
+	b3WorldTransform t = b3Body_GetTransform( id );
+	b3Vec3 v = b3Body_GetLinearVelocity( id );
+	b3Vec3 a = b3Body_GetAngularVelocity( id );
+	o[0] = t.p.x;
+	o[1] = t.p.y;
+	o[2] = t.p.z;
+	o[3] = t.q.v.x;
+	o[4] = t.q.v.y;
+	o[5] = t.q.v.z;
+	o[6] = t.q.s;
+	o[7] = v.x;
+	o[8] = v.y;
+	o[9] = v.z;
+	o[10] = a.x;
+	o[11] = a.y;
+	o[12] = a.z;
+}
+
 // subSteps 1..64; contactHertz, maxLinearSpeed, constraintHertz <= 0 keep Box3D's defaults. softHertz, softDamping and
 // softSpeed tune the contacts between soft-contact shapes (chain sets created with softContact: third_party/box3d-patches);
 // each <= 0 takes the regular contact's value. Returns the handle, or 0 on invalid input or when Box3D has no free world slot.
@@ -454,13 +513,8 @@ EMSCRIPTEN_KEEPALIVE int rd_drive( rdWorld* w, int first, int count, float* driv
 // Body type for bodies [first, first + count): kinematic != 0 or dynamic.
 EMSCRIPTEN_KEEPALIVE int rd_set_kinematic( rdWorld* w, int first, int count, int kinematic )
 {
-	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+	if ( !bodiesOk( w, first, count ) )
 		return RD_ERR_INDEX;
-	for ( int i = first; i < first + count; ++i )
-	{
-		if ( !w->bodyValid[i] )
-			return RD_ERR_INDEX;
-	}
 	for ( int i = first; i < first + count; ++i )
 		b3Body_SetType( w->bodies[i], kinematic ? b3_kinematicBody : b3_dynamicBody );
 	return 0;
@@ -469,30 +523,18 @@ EMSCRIPTEN_KEEPALIVE int rd_set_kinematic( rdWorld* w, int first, int count, int
 // Teleports bodies [first, first + count): 13 floats each (p, q xyzw, linear v, angular w). Validated first.
 EMSCRIPTEN_KEEPALIVE int rd_set_bodies( rdWorld* w, int first, int count, const float* states )
 {
-	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+	if ( !rangeOk( w, first, count ) )
 		return RD_ERR_INDEX;
 	for ( int i = 0; i < count; ++i )
 	{
-		const float* s = states + 13 * i;
-		b3Transform t;
-		int err = readFrame( s, &t );
+		int err = checkState( states + 13 * i );
 		if ( err != 0 )
 			return err;
-		if ( !allFinite( s + 7, 6 ) )
-			return RD_ERR_NONFINITE;
 		if ( !w->bodyValid[first + i] )
 			return RD_ERR_INDEX;
 	}
 	for ( int i = 0; i < count; ++i )
-	{
-		const float* s = states + 13 * i;
-		b3Transform t;
-		readFrame( s, &t );
-		b3BodyId id = w->bodies[first + i];
-		b3Body_SetTransform( id, t.p, t.q );
-		b3Body_SetLinearVelocity( id, ( b3Vec3 ){ s[7], s[8], s[9] } );
-		b3Body_SetAngularVelocity( id, ( b3Vec3 ){ s[10], s[11], s[12] } );
-	}
+		setState( w->bodies[first + i], states + 13 * i );
 	return 0;
 }
 
@@ -500,7 +542,7 @@ EMSCRIPTEN_KEEPALIVE int rd_set_bodies( rdWorld* w, int first, int count, const 
 // giving them the matching velocities. Validated first.
 EMSCRIPTEN_KEEPALIVE int rd_track( rdWorld* w, int first, int count, const float* frames, float timeStep )
 {
-	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+	if ( !rangeOk( w, first, count ) )
 		return RD_ERR_INDEX;
 	if ( !( timeStep > 0.0f ) || !finiteScalar( timeStep ) )
 		return RD_ERR_PARAM;
@@ -526,30 +568,13 @@ EMSCRIPTEN_KEEPALIVE int rd_track( rdWorld* w, int first, int count, const float
 // Reads bodies [first, first + count) into out: 13 floats each (p, q xyzw, v, w).
 EMSCRIPTEN_KEEPALIVE int rd_read( rdWorld* w, int first, int count, float* out )
 {
-	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+	if ( !rangeOk( w, first, count ) )
 		return RD_ERR_INDEX;
 	for ( int i = 0; i < count; ++i )
 	{
-		float* o = out + 13 * i;
 		if ( !w->bodyValid[first + i] )
 			return RD_ERR_INDEX;
-		b3BodyId id = w->bodies[first + i];
-		b3WorldTransform t = b3Body_GetTransform( id );
-		b3Vec3 v = b3Body_GetLinearVelocity( id );
-		b3Vec3 a = b3Body_GetAngularVelocity( id );
-		o[0] = t.p.x;
-		o[1] = t.p.y;
-		o[2] = t.p.z;
-		o[3] = t.q.v.x;
-		o[4] = t.q.v.y;
-		o[5] = t.q.v.z;
-		o[6] = t.q.s;
-		o[7] = v.x;
-		o[8] = v.y;
-		o[9] = v.z;
-		o[10] = a.x;
-		o[11] = a.y;
-		o[12] = a.z;
+		writeState( w->bodies[first + i], out + 13 * i );
 	}
 	return 0;
 }
@@ -558,7 +583,7 @@ EMSCRIPTEN_KEEPALIVE int rd_read( rdWorld* w, int first, int count, float* out )
 // (max linear m/s, max angular rad/s; <= 0 means no limit). Returns the number of bodies clamped.
 EMSCRIPTEN_KEEPALIVE int rd_clamp_speeds( rdWorld* w, int first, int count, const float* limits )
 {
-	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+	if ( !rangeOk( w, first, count ) )
 		return RD_ERR_INDEX;
 	if ( !allFinite( limits, 2 * count ) )
 		return RD_ERR_NONFINITE;
@@ -982,13 +1007,8 @@ EMSCRIPTEN_KEEPALIVE int rd_add_shape( rdWorld* w, int body, int kind, const flo
 // Collision filter of every shape of bodies [first, first + count). Validated first.
 EMSCRIPTEN_KEEPALIVE int rd_set_filter( rdWorld* w, int first, int count, int category, int mask )
 {
-	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+	if ( !bodiesOk( w, first, count ) )
 		return RD_ERR_INDEX;
-	for ( int i = first; i < first + count; ++i )
-	{
-		if ( !w->bodyValid[i] )
-			return RD_ERR_INDEX;
-	}
 	b3Filter filter = b3DefaultShapeDef().filter;
 	filter.categoryBits = (uint64_t)(uint32_t)category;
 	filter.maskBits = (uint64_t)(uint32_t)mask;
@@ -1007,13 +1027,8 @@ EMSCRIPTEN_KEEPALIVE int rd_set_filter( rdWorld* w, int first, int count, int ca
 // b3Body_Enable / b3Body_Disable, in index order). Validated first.
 EMSCRIPTEN_KEEPALIVE int rd_set_enabled( rdWorld* w, int first, int count, int enabled )
 {
-	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+	if ( !bodiesOk( w, first, count ) )
 		return RD_ERR_INDEX;
-	for ( int i = first; i < first + count; ++i )
-	{
-		if ( !w->bodyValid[i] )
-			return RD_ERR_INDEX;
-	}
 	for ( int i = first; i < first + count; ++i )
 	{
 		if ( enabled != 0 )
@@ -1027,13 +1042,8 @@ EMSCRIPTEN_KEEPALIVE int rd_set_enabled( rdWorld* w, int first, int count, int e
 // Whether bodies [first, first + count) may sleep (a body that may not keeps its island awake). Validated first.
 EMSCRIPTEN_KEEPALIVE int rd_set_sleep_enabled( rdWorld* w, int first, int count, int enabled )
 {
-	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+	if ( !bodiesOk( w, first, count ) )
 		return RD_ERR_INDEX;
-	for ( int i = first; i < first + count; ++i )
-	{
-		if ( !w->bodyValid[i] )
-			return RD_ERR_INDEX;
-	}
 	for ( int i = first; i < first + count; ++i )
 		b3Body_EnableSleep( w->bodies[i], enabled != 0 );
 	return 0;
@@ -1052,7 +1062,7 @@ EMSCRIPTEN_KEEPALIVE int rd_set_awake( rdWorld* w, int body, int awake )
 // Returns the number awake.
 EMSCRIPTEN_KEEPALIVE int rd_awake_states( const rdWorld* w, int first, int count, float* out )
 {
-	if ( w == NULL || first < 0 || count < 0 || first + count > w->bodyCount )
+	if ( !rangeOk( w, first, count ) )
 		return RD_ERR_INDEX;
 	int awake = 0;
 	for ( int i = 0; i < count; ++i )
@@ -1570,45 +1580,41 @@ static float chainSurfaceDistance( b3ShapeId shape, b3Vec3 p )
 	return b3Length( b3Sub( b3Shape_GetClosestPoint( shape, p ), p ) );
 }
 
-// Distance between segments [p1, q1] and [p2, q2] (closest points of two segments, clamped; Ericson 5.1.9).
-static float chainSegmentDistance( b3Vec3 p1, b3Vec3 q1, b3Vec3 p2, b3Vec3 q2 )
+// Closest points of segments [p1, q1] and [p2, q2] (Ericson 5.1.9): *c1 on the first, *c2 on the second.
+static void chainClosestPoints( b3Vec3 p1, b3Vec3 q1, b3Vec3 p2, b3Vec3 q2, b3Vec3* c1, b3Vec3* c2 )
 {
 	b3Vec3 d1 = b3Sub( q1, p1 ), d2 = b3Sub( q2, p2 ), r = b3Sub( p1, p2 );
 	float a = b3Dot( d1, d1 ), e = b3Dot( d2, d2 ), f = b3Dot( d2, r );
-	float s, t;
+	float s = 0.0f, t = 0.0f;
 	if ( a <= 1.0e-12f && e <= 1.0e-12f )
-		return b3Length( r );
-	if ( a <= 1.0e-12f )
 	{
-		s = 0.0f;
-		t = b3ClampFloat( f / e, 0.0f, 1.0f );
 	}
+	else if ( a <= 1.0e-12f )
+		t = b3ClampFloat( f / e, 0.0f, 1.0f );
 	else
 	{
-		float c = b3Dot( d1, r );
+		float cc = b3Dot( d1, r );
 		if ( e <= 1.0e-12f )
-		{
-			t = 0.0f;
-			s = b3ClampFloat( -c / a, 0.0f, 1.0f );
-		}
+			s = b3ClampFloat( -cc / a, 0.0f, 1.0f );
 		else
 		{
 			float b = b3Dot( d1, d2 ), denom = a * e - b * b;
-			s = denom > 1.0e-12f ? b3ClampFloat( ( b * f - c * e ) / denom, 0.0f, 1.0f ) : 0.0f;
+			s = denom > 1.0e-12f ? b3ClampFloat( ( b * f - cc * e ) / denom, 0.0f, 1.0f ) : 0.0f;
 			t = ( b * s + f ) / e;
 			if ( t < 0.0f )
 			{
 				t = 0.0f;
-				s = b3ClampFloat( -c / a, 0.0f, 1.0f );
+				s = b3ClampFloat( -cc / a, 0.0f, 1.0f );
 			}
 			else if ( t > 1.0f )
 			{
 				t = 1.0f;
-				s = b3ClampFloat( ( b - c ) / a, 0.0f, 1.0f );
+				s = b3ClampFloat( ( b - cc ) / a, 0.0f, 1.0f );
 			}
 		}
 	}
-	return b3Length( b3Sub( b3MulAdd( p1, s, d1 ), b3MulAdd( p2, t, d2 ) ) );
+	*c1 = b3MulAdd( p1, s, d1 );
+	*c2 = b3MulAdd( p2, t, d2 );
 }
 
 // World core segment and radius of a capsule or sphere shape; false for other shape types.
@@ -1656,7 +1662,11 @@ static bool chainContactResolvable( b3ShapeId link, b3ShapeId other, b3Pos point
 		return false;
 	b3Vec3 la, lb, oa, ob;
 	float lr, or;
-	if ( chainRoundShape( link, &la, &lb, &lr ) && chainRoundShape( other, &oa, &ob, &or ) && chainSegmentDistance( la, lb, oa, ob ) < or )
+	if ( !chainRoundShape( link, &la, &lb, &lr ) || !chainRoundShape( other, &oa, &ob, &or ) )
+		return true;
+	b3Vec3 onLink, onOther;
+	chainClosestPoints( la, lb, oa, ob, &onLink, &onOther );
+	if ( b3Length( b3Sub( onLink, onOther ) ) < or )
 	{
 		b3Vec3 rel = b3Sub( b3Body_GetWorldPointVelocity( b3Shape_GetBody( other ), point ), b3Body_GetWorldPointVelocity( c->bodies[i], point ) );
 		return b3Length( rel ) < RD_CHAIN_TUNNEL_SPEED;
@@ -1679,6 +1689,26 @@ static bool chainPreSolve( b3ShapeId shapeA, b3ShapeId shapeB, b3Pos point, b3Ve
 static int chainOk( const rdChains* c, int first, int count )
 {
 	return c != NULL && first >= 0 && count >= 0 && first + count <= c->count;
+}
+
+// Frees a chain set and its tables (some may be missing: a failed creation).
+static void chainsFree( rdChains* c )
+{
+	free( c->bodies );
+	free( c->isLink );
+	free( c->parent );
+	free( c->joints );
+	free( c->force );
+	free( c->pairs );
+	free( c->io );
+	free( c->anchor );
+	free( c->refs );
+	free( c->shapes );
+	free( c->slot );
+	free( c->ignoreSlots );
+	free( c->softSlots );
+	free( c->round );
+	free( c );
 }
 
 // Creates an empty chain set in world w with room for `capacity` bodies and `pairCapacity` pair joints; with softContact != 0
@@ -1712,21 +1742,7 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io || !c->anchor || !c->refs || !c->shapes ||
 		 !c->slot || !c->ignoreSlots || !c->softSlots || !c->round )
 	{
-		free( c->bodies );
-		free( c->isLink );
-		free( c->parent );
-		free( c->joints );
-		free( c->force );
-		free( c->pairs );
-		free( c->io );
-		free( c->anchor );
-		free( c->refs );
-		free( c->shapes );
-		free( c->slot );
-		free( c->ignoreSlots );
-		free( c->softSlots );
-		free( c->round );
-		free( c );
+		chainsFree( c );
 		return NULL;
 	}
 	b3World_SetPreSolveCallback( w->id, chainPreSolve, NULL );
@@ -1748,21 +1764,7 @@ EMSCRIPTEN_KEEPALIVE void rd_chains_destroy( rdChains* c, int destroyBodies )
 		return;
 	for ( int i = c->count - 1; destroyBodies && i >= 0; --i )
 		b3DestroyBody( c->bodies[i] );
-	free( c->bodies );
-	free( c->isLink );
-	free( c->parent );
-	free( c->joints );
-	free( c->force );
-	free( c->pairs );
-	free( c->io );
-	free( c->anchor );
-	free( c->refs );
-	free( c->shapes );
-	free( c->slot );
-	free( c->ignoreSlots );
-	free( c->softSlots );
-	free( c->round );
-	free( c );
+	chainsFree( c );
 }
 
 // A capsule shape of set c on body id; `ref` (links) marks it as a chain link for the anchored-contact rule.
@@ -2011,43 +2013,6 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_soft_own( rdChains* c, int link, int other )
 	if ( c->slot[other] >= 0 )
 		c->softSlots[link] |= (uint64_t)1 << c->slot[other];
 	return 0;
-}
-
-// Closest points of segments [p1, q1] and [p2, q2] (Ericson 5.1.9): *c1 on the first, *c2 on the second.
-static void chainClosestPoints( b3Vec3 p1, b3Vec3 q1, b3Vec3 p2, b3Vec3 q2, b3Vec3* c1, b3Vec3* c2 )
-{
-	b3Vec3 d1 = b3Sub( q1, p1 ), d2 = b3Sub( q2, p2 ), r = b3Sub( p1, p2 );
-	float a = b3Dot( d1, d1 ), e = b3Dot( d2, d2 ), f = b3Dot( d2, r );
-	float s = 0.0f, t = 0.0f;
-	if ( a <= 1.0e-12f && e <= 1.0e-12f )
-	{
-	}
-	else if ( a <= 1.0e-12f )
-		t = b3ClampFloat( f / e, 0.0f, 1.0f );
-	else
-	{
-		float cc = b3Dot( d1, r );
-		if ( e <= 1.0e-12f )
-			s = b3ClampFloat( -cc / a, 0.0f, 1.0f );
-		else
-		{
-			float b = b3Dot( d1, d2 ), denom = a * e - b * b;
-			s = denom > 1.0e-12f ? b3ClampFloat( ( b * f - cc * e ) / denom, 0.0f, 1.0f ) : 0.0f;
-			t = ( b * s + f ) / e;
-			if ( t < 0.0f )
-			{
-				t = 0.0f;
-				s = b3ClampFloat( -cc / a, 0.0f, 1.0f );
-			}
-			else if ( t > 1.0f )
-			{
-				t = 1.0f;
-				s = b3ClampFloat( ( b - cc ) / a, 0.0f, 1.0f );
-			}
-		}
-	}
-	*c1 = b3MulAdd( p1, s, d1 );
-	*c2 = b3MulAdd( p2, t, d2 );
 }
 
 // Reads every collider's world shape and filter into c->round. The projection turns links only: the colliders (drivers)
@@ -2320,47 +2285,17 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_set( rdChains* c, int first, int count )
 		return RD_ERR_INDEX;
 	for ( int i = first; i < first + count; ++i )
 	{
-		const float* s = c->io + RD_CHAIN_IO_FLOATS * i;
-		b3Transform t;
-		int err = readFrame( s, &t );
+		int err = checkState( c->io + RD_CHAIN_IO_FLOATS * i );
 		if ( err != 0 )
 			return err;
-		if ( !allFinite( s + 7, 6 ) )
-			return RD_ERR_NONFINITE;
 	}
 	for ( int i = first; i < first + count; ++i )
 	{
-		const float* s = c->io + RD_CHAIN_IO_FLOATS * i;
-		b3Transform t;
-		readFrame( s, &t );
-		b3BodyId id = c->bodies[i];
-		b3Body_SetTransform( id, t.p, t.q );
-		b3Body_SetLinearVelocity( id, ( b3Vec3 ){ s[7], s[8], s[9] } );
-		b3Body_SetAngularVelocity( id, ( b3Vec3 ){ s[10], s[11], s[12] } );
+		setState( c->bodies[i], c->io + RD_CHAIN_IO_FLOATS * i );
 		if ( c->isLink[i] )
-			b3Body_SetAwake( id, true );
+			b3Body_SetAwake( c->bodies[i], true );
 	}
 	return 0;
-}
-
-static void writeState( b3BodyId id, float* o )
-{
-	b3WorldTransform t = b3Body_GetTransform( id );
-	b3Vec3 v = b3Body_GetLinearVelocity( id );
-	b3Vec3 a = b3Body_GetAngularVelocity( id );
-	o[0] = t.p.x;
-	o[1] = t.p.y;
-	o[2] = t.p.z;
-	o[3] = t.q.v.x;
-	o[4] = t.q.v.y;
-	o[5] = t.q.v.z;
-	o[6] = t.q.s;
-	o[7] = v.x;
-	o[8] = v.y;
-	o[9] = v.z;
-	o[10] = a.x;
-	o[11] = a.y;
-	o[12] = a.z;
 }
 
 // Reads bodies [first, first + count) into io[13 i]: world state (p, q xyzw, v, w).
