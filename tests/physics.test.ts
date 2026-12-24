@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 import * as THREE from "three";
 import {
@@ -19,18 +18,8 @@ import {
   type PhysicsEngine
 } from "../src/index.js";
 import { limbMiddle } from "../src/humanoid-ragdoll.js";
+import { engine, wasm } from "./engine.js";
 import { syntheticHumanoid, type SyntheticOptions } from "./synthetic-humanoid.js";
-
-const wasm = (name: string) => readFile(new URL(`../wasm/${name}`, import.meta.url));
-const engines = new Map<string, Promise<PhysicsEngine>>();
-function engine(build: "simd" | "scalar" = "simd"): Promise<PhysicsEngine> {
-  let e = engines.get(build);
-  if (!e) {
-    e = loadPhysicsEngine({ simd: () => wasm("box3d.simd.wasm"), scalar: () => wasm("box3d.scalar.wasm"), prefer: build });
-    engines.set(build, e);
-  }
-  return e;
-}
 
 function rig(options: SyntheticOptions = {}) {
   const h = syntheticHumanoid(options);

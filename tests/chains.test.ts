@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 import * as THREE from "three";
 import { CHAIN_MASS_RATIO, ChainRig, ChainSet, loadPhysicsEngine, worldProfile, PhysicsInputError, type ChainDef, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld, type WorldOptions } from "../src/index.js";
+import { engine, wasm } from "./engine.js";
 
-const wasm = (name: string) => readFile(new URL(`../wasm/${name}`, import.meta.url));
-let enginePromise: Promise<PhysicsEngine> | null = null;
-const engine = () => (enginePromise ??= loadPhysicsEngine({ simd: () => wasm("box3d.simd.wasm"), scalar: () => wasm("box3d.scalar.wasm"), prefer: "simd" }));
 const DT = 1 / 60;
 
 function world(e: PhysicsEngine, subSteps = 8): PhysicsWorld {

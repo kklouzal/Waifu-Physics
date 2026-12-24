@@ -1,13 +1,11 @@
 // Rigid bodies, filters, sleep and slot reuse in a persistent world (native section "Persistent scenes and
 // rigid bodies"), on synthetic shapes.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 import {
   BODY_STATE_FLOATS,
   buildRagdollSpec,
   FRAME_FLOATS,
-  loadPhysicsEngine,
   MAX_WORLD_PINS,
   PhysicsInputError,
   Ragdoll,
@@ -15,11 +13,8 @@ import {
   type PhysicsWorld,
   type ShapeSpec
 } from "../src/index.js";
+import { engine } from "./engine.js";
 import { syntheticHumanoid } from "./synthetic-humanoid.js";
-
-const wasm = (name: string) => readFile(new URL(`../wasm/${name}`, import.meta.url));
-let shared: Promise<PhysicsEngine> | null = null;
-const engine = () => (shared ??= loadPhysicsEngine({ simd: () => wasm("box3d.simd.wasm"), scalar: () => wasm("box3d.scalar.wasm") }));
 
 const STATIC = 1;
 const RAGDOLL = 2;

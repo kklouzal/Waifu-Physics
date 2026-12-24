@@ -1,19 +1,8 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 import * as THREE from "three";
-import { ENTRY_PLANE, ENTRY_SHAPE, loadPhysicsEngine, PhysicsInputError, SHAPE_BOX, SHAPE_CAPSULE, SPHERE_ENTRY_FLOATS, SPHERE_SHAPE_FLOATS, SphereQueryBatch, type ContactPlane, type PhysicsEngine } from "../src/index.js";
-
-const wasm = (name: string) => readFile(new URL(`../wasm/${name}`, import.meta.url));
-const engines = new Map<string, Promise<PhysicsEngine>>();
-function engine(build: "simd" | "scalar" = "simd"): Promise<PhysicsEngine> {
-  let e = engines.get(build);
-  if (!e) {
-    e = loadPhysicsEngine({ simd: () => wasm("box3d.simd.wasm"), scalar: () => wasm("box3d.scalar.wasm"), prefer: build });
-    engines.set(build, e);
-  }
-  return e;
-}
+import { ENTRY_PLANE, ENTRY_SHAPE, PhysicsInputError, SHAPE_BOX, SHAPE_CAPSULE, SPHERE_ENTRY_FLOATS, SPHERE_SHAPE_FLOATS, SphereQueryBatch, type ContactPlane } from "../src/index.js";
+import { engine } from "./engine.js";
 
 type Entry = { kind: number; a: number; n: THREE.Vector3; d: number };
 function entries(batch: SphereQueryBatch, i: number): Entry[] {
