@@ -115,8 +115,9 @@ export async function loadPhysicsEngine(options: LoadPhysicsEngineOptions): Prom
   const module = await Promise.race([created, failed]);
   // Minified exports are positional. Reject a stale binary before the
   // first allocation can dispatch through a mismatched loader.
-  // rd_world_create took 9 parameters before the soft contact tuning (an older binary would drop it silently).
-  if (typeof module._malloc !== "function" || typeof module._rd_spherical_parent !== "function" || typeof module._rd_revolute_parent !== "function" || module._rd_world_create?.length !== 12) {
+  // rd_world_create took 9 parameters before the soft contact tuning, rd_chains_add_driver 3 before soft colliders (an
+  // older binary would drop them silently).
+  if (typeof module._malloc !== "function" || typeof module._rd_spherical_parent !== "function" || typeof module._rd_revolute_parent !== "function" || module._rd_world_create?.length !== 12 || module._rd_chains_add_driver?.length !== 4) {
     throw new Error("waifu-physics: WASM binary does not match the loader");
   }
   return new PhysicsEngine(module, build, performance.now() - started);
@@ -238,7 +239,7 @@ export interface WorldOptions {
   /** Contact stiffness (Hz); 0 keeps Box3D's default. */
   contactHertz?: number;
   /**
-   * Contacts between soft-contact shapes (a chain set's links and colliders, ChainRigOptions.softContact; a local Box3D
+   * Contacts between chain links and `soft` colliders of chain sets (ChainColliderDef.soft; a local Box3D
    * modification, see THIRD_PARTY_NOTICES.md): their own stiffness (Hz), damping ratio and push-out speed (m/s) instead
    * of the regular contact's. Each 0 or absent takes the regular contact's value (Box3D: 30 Hz, ratio 10, 3 m/s).
    */

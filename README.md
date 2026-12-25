@@ -138,20 +138,13 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   A millimetre mount carrying a heavy part (a wing, a bag) would need a spring far above the cap and hang well off its
   pose; links of such joints get the inertia the spring needs at `CHAIN_DRIVE_HEADROOM` (0.8) of the cap, a tiny share
   of what the joint carries.
-- Soft contact (`ChainRigOptions.softContact`, `WorldOptions.softContact`): a rig's links meet its own colliders (and
-  those of any other soft rig they meet) with the world's soft contact tuning (hertz, damping ratio, push-out speed)
-  instead of the regular contact, which still applies to everything else they touch (the floor, props, a ragdoll). A body collider moved into a link by the
-  animation (a forearm in a skirt panel) then presses it aside gently instead of fighting its stiff joint spring and
-  whipping the links below. Box3D itself only distinguishes static from non-static contacts: this is a local
-  modification (see Engine notes).
-- Resting contacts: Box3D contacts are soft (the world's contact hertz) and the joint springs are stiff, so a spring
-  pressing a link onto a collider of its set settled millimetres to centimetres inside it. After each step
-  (`ChainSet.project`, called by `postStep`) a link overlapping a collider it meets is turned about its joint anchor
-  out of it, with the links hanging from it, and its velocity into it is removed (`projected` counts turns). Left to
-  the contact rules: a link anchored inside the collider, a collider it already rested against as built (part of its
-  styled shape, `ChainSet.softOwn`), a collider marked `soft` (`ChainColliderDef.soft`: arms and hands, which move among
-  cloth: turned out of one again and again, a panel caught on its round side was swung by it), and a turn that would
-  sink it deeper into a collider it skips (its own carrier).
+- Contacts: a rig's links meet its colliders with Box3D's regular contact, the only thing that keeps them apart: a
+  link pressed onto a collider by its joint spring settles where the two are in balance, a little inside it, and lies
+  still there. A part that moves among cloth is marked `soft` (`ChainColliderDef.soft`: arms and hands; tuning in
+  `WorldOptions.softContact`: hertz, damping ratio, push-out speed). Moved into a link by the animation (a forearm in
+  a skirt panel) it then presses it aside gently instead of fighting its stiff joint spring and whipping the links
+  below. Box3D itself only distinguishes static from non-static contacts: the soft class is a local modification (see
+  Engine notes).
 - Failed joints: under accelerations beyond what the solver resolves at the world's substeps (a fling at about 20 g on
   millimetre links) a chain of short stiff links can run away into a spin that never settles. A chain with a link
   `CHAIN_BREAK_DISTANCE` (5 cm) off its joint anchor (or a non-finite state) is placed back in the shape its bones are
@@ -180,7 +173,7 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
 
 - Box3D is built with one local modification (`third_party/box3d-patches/soft-contact.patch`, applied by
   `scripts/build-wasm.sh` to a copy of the submodule's sources): a soft contact class. Contacts between two
-  shapes that both enable soft contact (a chain set's links and colliders, `ChainRigOptions.softContact`) use the
+  shapes that both enable soft contact (a chain set's links and its `soft` colliders) use the
   world's soft contact tuning (`WorldOptions.softContact`) in both contact solvers (coloured and overflow) instead
   of the regular or static softness. Without soft shapes, simulations are bit-identical to unmodified Box3D (the
   soft-class blends select the regular values). Box3D snapshot and recording formats carry the new world scalars

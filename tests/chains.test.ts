@@ -6,8 +6,8 @@ import { engine, wasm } from "./engine.js";
 
 const DT = 1 / 60;
 
-function world(e: PhysicsEngine, subSteps = 8): PhysicsWorld {
-  return e.createWorld({ subSteps, maxLinearSpeed: 40, constraintHertz: 0.25 * 60 * subSteps, constraintDamping: 2 });
+function world(e: PhysicsEngine, subSteps = 8, options: WorldOptions = {}): PhysicsWorld {
+  return e.createWorld({ subSteps, maxLinearSpeed: 40, constraintHertz: 0.25 * 60 * subSteps, constraintDamping: 2, ...options });
 }
 
 /** A root object with a chain of n bones of length len along dir (root units = metres). */
@@ -182,14 +182,14 @@ test("a light helper link carrying a heavy one: its mass and inertia are floored
 });
 
 /** A hanging 3-link chain and a kinematic capsule collider on its own bone (category 16). */
-function hangingWithCollider(e: PhysicsEngine, colliderAt: THREE.Vector3, linkRadius = 0.01, over: Partial<ChainLinkParams> = {}, soft = false) {
-  const w = world(e, 16);
+function hangingWithCollider(e: PhysicsEngine, colliderAt: THREE.Vector3, linkRadius = 0.01, over: Partial<ChainLinkParams> = {}, softHertz = 0) {
+  const w = world(e, 16, { softContact: { hertz: softHertz } });
   const c = chain(3, 0.06, [0, -1, 0]);
   const holder = new THREE.Object3D();
   holder.position.copy(colliderAt);
   c.root.add(holder);
   c.root.updateMatrixWorld(true);
-  const collider = { bone: holder, c1: new THREE.Vector3(0, 0, -0.1), c2: new THREE.Vector3(0, 0, 0.1), radius: 0.04, category: 16, mask: 8, soft };
+  const collider = { bone: holder, c1: new THREE.Vector3(0, 0, -0.1), c2: new THREE.Vector3(0, 0, 0.1), radius: 0.04, category: 16, mask: 8, soft: softHertz > 0 };
   const rig = new ChainRig(w, [{ parent: c.root, bones: c.bones, restLocal: c.bones.map((b) => b.quaternion.clone()), tail: c.tail, links: c.bones.map(() => params({ mask: 1 | 16, radius: linkRadius, ...over })) }], [collider], [], { maxHertz: 120 });
   return { w, c, holder, rig };
 }
@@ -215,7 +215,6 @@ test("contacts: a collider over a link's joint anchor is passed (it cannot be re
     stretch = Math.max(stretch, below.rig.metrics().stretchMax);
   }
   const m = below.rig.metrics();
-  // Turned out of the collider after each step (contacts alone, soft against the springs, left 4-6 mm).
   assert.ok(m.penetrationMax < 0.0015, `below: penetration ${m.penetrationMax} m`);
   assert.ok(m.deviationMax > 0.03, `below: pushed aside ${m.deviationMax} rad`);
   assert.ok(stretch < 0.002, `below: stretch ${stretch} m`);
@@ -223,32 +222,51 @@ test("contacts: a collider over a link's joint anchor is passed (it cannot be re
   below.w.dispose();
 });
 
-test("contacts: a stiff chain pressed into a collider (a skirt held in its shape as the thigh rises) rests outside it", async () => {
+test("contacts: links pressed onto a collider by their springs (a skirt held in its shape as the thigh rises) lie still on it, however stiff", async () => {
   const e = await engine();
-  // Stiff (sag 0.02 rad): the springs hold the chain where the collider is; soft contacts alone leave it inside.
-  // The collider starts clear of the chain and moves into it (a thigh rising as she sits); one it already rests against
-  // at build is part of the chain's styled shape and stays a soft contact.
-  const pressed = hangingWithCollider(e, new THREE.Vector3(0.12, -0.13, 0), 0.01, { sag: 0.02, zeta: 0.5 });
-  for (let i = 0; i < 180; i++) {
-    pressed.holder.position.x = Math.max(0.035, 0.12 - i * 0.002);
-    step(pressed.rig, pressed.w, pressed.c.root);
+  for (const [sag, inside] of [[0.02, 0.0035], [0.05, 0.002], [0.1, 0.0015], [0.2, 0.001]] as const) {
+    const { rig, w, c, holder } = hangingWithCollider(e, new THREE.Vector3(0.12, -0.13, 0), 0.01, { sag, zeta: 0.5 });
+    const tip = c.bones.at(-1)!, track: THREE.Vector3[] = [];
+    for (let i = 0; i < 480; i++) {
+      holder.position.x = Math.max(0.035, 0.12 - i * 0.002);
+      step(rig, w, c.root);
+      if (i >= 360) track.push(tip.localToWorld(c.tail.clone()));
+    }
+    const m = rig.metrics();
+    // The contact alone bears the spring: a little inside, and at rest. Turned out of it after each step as well, the
+    // tip went to and fro by up to 1.8 mm.
+    assert.ok(m.penetrationAnyMax < inside, `sag ${sag}: ${m.penetrationAnyMax} m inside`);
+    assert.ok(m.stretchMax < 0.002, `sag ${sag}: stretch ${m.stretchMax} m`);
+    assert.ok(m.deviationMax > 0.03, `sag ${sag}: pushed aside`);
+    const span = new THREE.Box3().setFromPoints(track).getSize(new THREE.Vector3()).length();
+    assert.ok(span < 0.00005, `sag ${sag}: moves by ${(span * 1000).toFixed(3)} mm in two seconds`);
+    rig.dispose();
+    w.dispose();
   }
-  const m = pressed.rig.metrics();
-  assert.ok(m.penetrationAnyMax < 0.0015, `pressed: ${m.penetrationAnyMax} m inside`);
-  assert.ok(m.stretchMax < 0.002, `pressed: stretch ${m.stretchMax} m`);
-  assert.ok(pressed.rig.projected > 0, "turned out after steps");
-  pressed.rig.dispose();
-  pressed.w.dispose();
-  // A soft one (an arm among cloth) pushes it aside too, by the contact alone.
-  const pushed = hangingWithCollider(e, new THREE.Vector3(0.12, -0.13, 0), 0.01, { sag: 0.2, zeta: 0.5 }, true);
-  for (let i = 0; i < 180; i++) {
-    pushed.holder.position.x = Math.max(0.035, 0.12 - i * 0.002);
-    step(pushed.rig, pushed.w, pushed.c.root);
-  }
-  assert.ok(pushed.rig.metrics().deviationMax > 0.03, `pushed aside: ${pushed.rig.metrics().deviationMax} rad`);
-  assert.equal(pushed.rig.projected, 0, "never turned out");
-  pushed.rig.dispose();
-  pushed.w.dispose();
+});
+
+test("contacts: a soft collider moved into a stiff panel (a forearm into a skirt) presses it aside without whipping it", async () => {
+  const e = await engine();
+  // The panel's tip: its largest way in one step, the largest change of that from step to step, and its way at the end.
+  const swept = (softHertz: number) => {
+    const { rig, w, c, holder } = hangingWithCollider(e, new THREE.Vector3(0.16, -0.05, 0), 0.02, { sag: 0.02, zeta: 0.5 }, softHertz);
+    const tip = c.bones.at(-1)!, track: THREE.Vector3[] = [];
+    for (let i = 0; i < 180; i++) {
+      // 12 cm in a quarter of a second, and held there.
+      holder.position.x = 0.16 - 0.12 * THREE.MathUtils.smoothstep(i, 60, 75);
+      step(rig, w, c.root);
+      track.push(tip.localToWorld(c.tail.clone()));
+    }
+    const ways = track.slice(1).map((p, i) => p.clone().sub(track[i]!));
+    rig.dispose();
+    w.dispose();
+    return { most: Math.max(...ways.map((v) => v.length())), jerk: Math.max(...ways.slice(1).map((v, i) => v.distanceTo(ways[i]!))), last: ways.at(-1)!.length() };
+  };
+  const soft = swept(3), regular = swept(0);
+  assert.ok(soft.most > 0.005, `it is pressed aside: ${soft.most} m in a step`);
+  assert.ok(soft.most < 0.018, `the tip moves ${soft.most} m in a step`);
+  assert.ok(soft.jerk < 0.013 && soft.jerk < 0.7 * regular.jerk, `the tip jerks by ${soft.jerk} m (regular contact ${regular.jerk})`);
+  assert.ok(soft.last < 0.0001, `it comes to rest: ${soft.last} m in the last step`);
 });
 
 test("a chain branching off a link (a VRM 0.x branch) is jointed to it: the link carries it and the tree holds its shape", async () => {
@@ -729,7 +747,7 @@ test("a rig simulated away from where she is drawn (shift): a figure drawn under
 function softContactRun(e: PhysicsEngine, options: WorldOptions, softContact: boolean, colliders: number, floor = false): Float32Array {
   const w = e.createWorld({ subSteps: 8, maxLinearSpeed: 40, constraintHertz: 120, constraintDamping: 2, ...options });
   const identity = [0, 0, 0, 0, 0, 0, 1];
-  const set = new ChainSet(w, 2 + colliders, 0, softContact);
+  const set = new ChainSet(w, 2 + colliders);
   const anchor = set.addDriver([0, 1, 0, 0, 0, 0, 1], null, { category: 0, mask: 0 });
   const first = set.count;
   const frames = new Float32Array(Math.max(1, colliders) * 7);
@@ -737,7 +755,7 @@ function softContactRun(e: PhysicsEngine, options: WorldOptions, softContact: bo
     for (let k = 0; k < colliders; k++) frames.set([x, 0.9, 0, 0, 0, 0, 1], k * 7);
   };
   place(0.06);
-  for (let k = 0; k < colliders; k++) set.addDriver(frames.subarray(k * 7, k * 7 + 7), { c1: [0, 0, -0.05], c2: [0, 0, 0.05], radius: 0.03 }, { category: 16, mask: 8 });
+  for (let k = 0; k < colliders; k++) set.addDriver(frames.subarray(k * 7, k * 7 + 7), { c1: [0, 0, -0.05], c2: [0, 0, 0.05], radius: 0.03 }, { category: 16, mask: 8 }, undefined, softContact);
   const link = set.addLink({ parent: anchor, frame: [0, 1, 0, 0, 0, 0, 1], c1: [0, 0, 0], c2: [0, -0.2, 0], radius: 0.02, density: 200, friction: 0.3, linearDamping: 0, angularDamping: 0, gravityScale: floor ? 1 : 0, frameA: identity, frameB: identity, cone: 1.5, twistLo: -0.2, twistHi: 0.2, hertz: 8, dampingRatio: 0.5, force: null, sleepThreshold: 0, category: 8, mask: 1 | 4 | 16 });
   let prop = -1;
   if (floor) {
@@ -761,7 +779,7 @@ function softContactRun(e: PhysicsEngine, options: WorldOptions, softContact: bo
   return trace;
 }
 
-test("soft contact: a soft set's links meet its colliders with the world's soft tuning, exactly as a world-wide tuning would (wide and overflow solvers); other contacts are unchanged", async () => {
+test("soft contact: links meet soft colliders with the world's soft tuning, exactly as a world-wide tuning would (wide and overflow solvers); other contacts are unchanged", async () => {
   for (const prefer of ["simd", "scalar"] as const) {
     const e = await loadPhysicsEngine({ simd: () => wasm("box3d.simd.wasm"), scalar: () => wasm("box3d.scalar.wasm"), prefer });
     // 1 collider: a coloured (wide) constraint. 30 coincident ones on one link: more than the graph colours one dynamic
@@ -771,7 +789,7 @@ test("soft contact: a soft set's links meet its colliders with the world's soft 
       const worldWide = softContactRun(e, { contactHertz: 4 }, false, n);
       assert.deepEqual(soft, worldWide, `${prefer}, ${n} colliders: soft class at 4 Hz = world-wide 4 Hz`);
       const regular = softContactRun(e, {}, false, n);
-      assert.deepEqual(softContactRun(e, { softContact: { hertz: 4 } }, false, n), regular, `${prefer}, ${n}: a set without softContact keeps the regular contact`);
+      assert.deepEqual(softContactRun(e, { softContact: { hertz: 4 } }, false, n), regular, `${prefer}, ${n}: a collider that is not soft keeps the regular contact`);
       assert.deepEqual(softContactRun(e, {}, true, n), regular, `${prefer}, ${n}: soft tuning defaults to the regular one`);
       // Softer: the link stays deeper inside the colliders while they press it (x of its tip, pushed toward -x).
       const x = (t: Float32Array, i: number) => {
@@ -784,7 +802,7 @@ test("soft contact: a soft set's links meet its colliders with the world's soft 
       assert.ok(x(slow, 59) > x(soft, 59) + 0.002, `${prefer}, ${n}: push-out speed ${x(slow, 59)} vs ${x(soft, 59)}`);
       assert.notDeepEqual(softContactRun(e, { softContact: { hertz: 4, dampingRatio: 1 } }, true, n), soft, `${prefer}, ${n}: damping ratio`);
     }
-    // The floor and a prop are not soft shapes: the link's contacts with them, and theirs, are the regular ones.
+    // The floor and a prop are not soft: the link's contacts with them, and theirs, are the regular ones.
     const plain = softContactRun(e, {}, false, 0, true);
     assert.deepEqual(softContactRun(e, { softContact: { hertz: 4 } }, true, 0, true), plain, `${prefer}: floor and prop contacts unchanged`);
     assert.ok(plain[59 * 26 + 14]! > 0.75 + 0.03 - 0.002, `${prefer}: the prop rests on the floor (y ${plain[59 * 26 + 14]})`);

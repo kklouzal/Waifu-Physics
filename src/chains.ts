@@ -94,13 +94,11 @@ export class ChainSet {
     /** Bodies (drivers and links) the set can hold. */
     readonly capacity: number,
     /** Pair joints the set can hold. */
-    readonly pairCapacity = 0,
-    /** Its shapes (links and colliders) meet each other, and those of other soft sets, with the world's soft contact tuning (WorldOptions.softContact). */
-    readonly softContact = false
+    readonly pairCapacity = 0
   ) {
     const { engine, handle } = world.native();
     this.engine = engine;
-    const set = engine.call("rd_chains_create", handle, capacity, pairCapacity, softContact ? 1 : 0);
+    const set = engine.call("rd_chains_create", handle, capacity, pairCapacity);
     if (!set) throw new PhysicsInputError("chains create", -5);
     this.handle = set;
     this.io = engine.call("rd_chains_io", set);
@@ -133,8 +131,11 @@ export class ChainSet {
     return view;
   }
 
-  /** A kinematic driver at `frame`: a bare anchor (capsule null) or a capsule collider. */
-  addDriver(frame: ArrayLike<number>, capsule: ChainCapsule | null, filter: ChainFilter, friction = 0.4): number {
+  /**
+   * A kinematic driver at `frame`: a bare anchor (capsule null) or a capsule collider. Links meet a `soft` one with the
+   * world's soft contact tuning (WorldOptions.softContact) instead of the regular contact.
+   */
+  addDriver(frame: ArrayLike<number>, capsule: ChainCapsule | null, filter: ChainFilter, friction = 0.4, soft = false): number {
     const e = this.live();
     const io = this.stage;
     for (let k = 0; k < FRAME_FLOATS; k++) io[k] = frame[k]!;
@@ -149,7 +150,7 @@ export class ChainSet {
     }
     io[14] = friction;
     this.push(0, 2);
-    const index = checkCode("chains addDriver", e.call("rd_chains_add_driver", this.handle, filter.category >>> 0, filter.mask >>> 0));
+    const index = checkCode("chains addDriver", e.call("rd_chains_add_driver", this.handle, filter.category >>> 0, filter.mask >>> 0, soft ? 1 : 0));
     this.bodies = index + 1;
     return index;
   }
@@ -207,11 +208,6 @@ export class ChainSet {
   /** Disables collision between link `link` and body `other` of this set, e.g. a collider driver (uses a pair slot). */
   ignoreOwn(link: number, other: number): number {
     return checkCode("chains ignoreOwn", this.live().call("rd_chains_ignore_own", this.handle, link, other));
-  }
-
-  /** `project` leaves link `link` and collider driver `other` to the contact (it rested there as built, or pushes softly). */
-  softOwn(link: number, other: number): void {
-    checkCode("chains softOwn", this.live().call("rd_chains_soft_own", this.handle, link, other));
   }
 
   /** Disables collision between link `link` and body `body` of the world's own table (uses a pair slot). */
@@ -277,15 +273,6 @@ export class ChainSet {
       out[d + 4] = io[o + 4]!;
     }
     return awake;
-  }
-
-  /**
-   * After a step: turns each of links [first, first + count) that overlaps a collider of this set it meets out of it
-   * about its joint anchor and removes its velocity into it (contacts are soft against the joint springs). Returns the
-   * number of links turned.
-   */
-  project(first: number, count: number): number {
-    return checkCode("chains project", this.live().call("rd_chains_project", this.handle, first, count));
   }
 
   /** Body masses (kg; 0 for drivers). */

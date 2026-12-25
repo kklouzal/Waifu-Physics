@@ -124,8 +124,8 @@ export interface ChainColliderDef {
   mask: number;
   friction?: number;
   /**
-   * It pushes links by the soft contact alone, they are never turned out of it after a step (postStep). For a part that
-   * moves among cloth (an arm, a hand): turned out again and again, a panel caught on its round side was swung by it.
+   * Links meet it with the world's soft contact tuning (WorldOptions.softContact) instead of the regular contact. For a
+   * part that moves among cloth (an arm, a hand): the regular contact threw a panel's stiff joints about as it came in.
    */
   soft?: boolean;
 }
@@ -160,12 +160,6 @@ export interface ChainRigOptions {
   /** Caps on the engine drive (stability with few substeps): spring hertz and damping ratio. Default none. */
   maxHertz?: number;
   maxDampingRatio?: number;
-  /**
-   * Links meet the rig's colliders (and those of any other soft rig or set they meet) with the world's soft contact tuning
-   * (WorldOptions.softContact) instead of the regular contact (still used against everything else: the floor, props, a
-   * ragdoll). Default false.
-   */
-  softContact?: boolean;
 }
 
 export interface ChainMetrics {
@@ -261,7 +255,6 @@ interface DriverRec {
   c2: THREE.Vector3 | null;
   radius: number;
   category: number;
-  soft: boolean;
 }
 
 const v1 = new THREE.Vector3();
@@ -414,8 +407,6 @@ export class ChainRig {
   resets = 0;
   /** Chains placed back on their bones after a joint failed (CHAIN_BREAK_DISTANCE). */
   recoveries = 0;
-  /** Link turns out of the rig's colliders after steps (ChainSet.project), summed. */
-  projected = 0;
   private readonly linkRead: Float32Array;
   /** Links placed back this step (recoverBroken). */
   private readonly movedLinks: Uint8Array;
@@ -461,15 +452,15 @@ export class ChainRig {
     for (const [ci, chain] of chains.entries()) {
       if (!anchorLink[ci] && !anchorOf.has(chain.parent)) {
         anchorOf.set(chain.parent, this.drivers.length);
-        this.drivers.push({ bone: chain.parent, c1: null, c2: null, radius: 0, category: 0, soft: false });
+        this.drivers.push({ bone: chain.parent, c1: null, c2: null, radius: 0, category: 0 });
       }
     }
     this.firstCollider = this.drivers.length;
     this.colliderCount = colliders.length;
-    for (const c of colliders) this.drivers.push({ bone: c.bone, c1: c.c1, c2: c.c2, radius: c.radius, category: c.category, soft: c.soft ?? false });
+    for (const c of colliders) this.drivers.push({ bone: c.bone, c1: c.c1, c2: c.c2, radius: c.radius, category: c.category });
     const linkCount = chains.reduce((n, c) => n + c.bones.length, 0);
     const ignores = chains.reduce((n, c) => n + c.links.reduce((m, l) => m + (l.ignore?.length ?? 0) + (l.ignoreColliders?.length ?? 0), 0), 0);
-    this.set = new ChainSet(world, this.drivers.length + linkCount, pairs.length + ignores, options.softContact ?? false);
+    this.set = new ChainSet(world, this.drivers.length + linkCount, pairs.length + ignores);
     const frame = new Float32Array(FRAME_FLOATS);
     try {
       this.drivers.forEach((d, i) => {
@@ -477,7 +468,7 @@ export class ChainRig {
         const s = worldScale(d.bone);
         const col = i >= anchorOf.size ? colliders[i - anchorOf.size]! : null;
         const capsule = d.c1 && d.c2 ? { c1: [d.c1.x * s, d.c1.y * s, d.c1.z * s], c2: [d.c2.x * s, d.c2.y * s, d.c2.z * s], radius: d.radius } : null;
-        this.set.addDriver(frame, capsule, { category: col?.category ?? 0, mask: col?.mask ?? 0 }, col?.friction ?? 0.4);
+        this.set.addDriver(frame, capsule, { category: col?.category ?? 0, mask: col?.mask ?? 0 }, col?.friction ?? 0.4, col?.soft);
       });
       this.firstLink = this.drivers.length;
       const anchorBone = (ci: number) => {
@@ -726,24 +717,6 @@ export class ChainRig {
       for (const collider of p.ignoreColliders ?? []) {
         if (!(collider >= 0 && collider < this.colliderCount)) throw new Error(`chain rig: ${bone.name} ignores collider ${collider} of ${this.colliderCount}`);
         this.set.ignoreOwn(body, this.firstCollider + collider);
-      }
-      // Colliders it meets that it already rests against as built (a skirt panel over a thigh: part of its styled shape),
-      // and the soft ones, are left to the soft contact by ChainSet.project.
-      bone.matrixWorld.decompose(v3, q2, s1);
-      const la = v1.copy(c1).applyQuaternion(q2).add(v3).clone();
-      const lb = v2.copy(c2).applyQuaternion(q2).add(v3).clone();
-      for (let k = 0; k < this.colliderCount; k++) {
-        const d = this.drivers[this.firstCollider + k]!;
-        if (!d.c1 || !d.c2 || (d.category & p.mask) === 0 || p.ignoreColliders?.includes(k)) continue;
-        if (d.soft) {
-          this.set.softOwn(body, this.firstCollider + k);
-          continue;
-        }
-        const sc = worldScale(d.bone);
-        d.bone.matrixWorld.decompose(v3, q3, s1);
-        const ca = d.c1.clone().multiplyScalar(sc).applyQuaternion(q3).add(v3);
-        const cb = d.c2.clone().multiplyScalar(sc).applyQuaternion(q3).add(v3);
-        if (segmentDistance(la, lb, ca, cb) < radius + d.radius) this.set.softOwn(body, this.firstCollider + k);
       }
       parentBody = body;
     }
@@ -1013,13 +986,11 @@ export class ChainRig {
   }
 
   /**
-   * After a world step: links overlapping the rig's colliders are turned out of them (contacts are soft against the
-   * joint springs: a skirt held in its styled shape settled centimetres into her thighs as she sat), then the links'
-   * local rotations are read (one call); chains with a failed joint are placed back in their drawn shape.
+   * After a world step: the links' local rotations are read (one call); chains with a failed joint are placed back in
+   * their drawn shape.
    */
   postStep(): void {
     this.prevLocal.set(this.curLocal);
-    if (this.links.length) this.projected += this.set.project(this.firstLink, this.links.length);
     this.awake = this.links.length ? this.set.readLocal(this.firstLink, this.links.length, this.curLocal) : 0;
     this.recoverBroken();
   }
