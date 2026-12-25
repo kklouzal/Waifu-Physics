@@ -1512,25 +1512,25 @@ typedef struct rdChainRef
 // What a body's springs aim by (chainAim), beside what Box3D holds.
 typedef struct rdChainAim
 {
-	// The contact capsule (body-local; radius 0: none), half its length with an end, and filter bits.
+	// The contact capsule (body-local; radius 0: none).
 	b3Vec3 c1, c2;
-	float radius, reach;
-	uint32_t category, mask;
+	float radius;
 	// Links: joint frames, the spring's target (rd_chains_tune) and the styled turn in it (without the sag it makes up for).
 	b3Transform fa;
 	b3Quat fb, target, styled;
 	bool sprung, turned;
-	// Where the coming step takes a driver, or where a link's spring aims it from there; a collider's capsule in the world and its middle.
-	b3Vec3 p, a, b, mid;
+	int firstPass; // Links: the first of its passes, or -1.
+	// Where the coming step takes a driver, or where a link's spring aims it from there.
+	b3Vec3 p;
 	b3Quat q;
 	// Where the body was built.
 	b3Transform built;
 } rdChainAim;
 
-// A link and a body of its set that do not collide, and how deep the link's aim may go into it (m, FLT_MAX: anyhow).
+// A body of its set that a link lay in as built and has no contact with: its spring aims it no deeper into it (chainAim).
 typedef struct rdChainPass
 {
-	int link, other;
+	int other, next; // The link's next one (index into passes), or -1.
 	float deep;
 } rdChainPass;
 
@@ -1553,9 +1553,8 @@ typedef struct rdChains
 	float* anchor;
 	rdChainRef* refs;
 	rdChainAim* aim;
-	rdChainPass* pass; // Per pair slot (rd_chains_ignore_own).
-	int* firm; // The drivers links meet with the regular contact, in their order.
-	int firmCount;
+	rdChainPass* passes; // At most one per pair slot.
+	int passCount;
 } rdChains;
 
 static bool chainRoundShape( b3ShapeId shape, b3Vec3* a, b3Vec3* b, float* radius );
@@ -1704,8 +1703,7 @@ static void chainsFree( rdChains* c )
 	free( c->anchor );
 	free( c->refs );
 	free( c->aim );
-	free( c->pass );
-	free( c->firm );
+	free( c->passes );
 	free( c );
 }
 
@@ -1731,10 +1729,9 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 	c->io = calloc( (size_t)( capacity > RD_CHAIN_IO_MIN_SLOTS ? capacity : RD_CHAIN_IO_MIN_SLOTS ) * RD_CHAIN_IO_FLOATS, sizeof( float ) );
 	c->anchor = calloc( (size_t)capacity * 3, sizeof( float ) );
 	c->aim = calloc( (size_t)capacity, sizeof( rdChainAim ) );
-	c->firm = calloc( (size_t)capacity, sizeof( int ) );
-	c->pass = calloc( (size_t)( pairCapacity > 0 ? pairCapacity : 1 ), sizeof( rdChainPass ) );
+	c->passes = calloc( (size_t)( pairCapacity > 0 ? pairCapacity : 1 ), sizeof( rdChainPass ) );
 	c->refs = calloc( (size_t)capacity, sizeof( rdChainRef ) );
-	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io || !c->anchor || !c->refs || !c->aim || !c->pass || !c->firm )
+	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io || !c->anchor || !c->refs || !c->aim || !c->passes )
 	{
 		chainsFree( c );
 		return NULL;
@@ -1813,11 +1810,6 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_driver( rdChains* c, uint32_t category, u
 	m->c1 = ( b3Vec3 ){ io[7], io[8], io[9] };
 	m->c2 = ( b3Vec3 ){ io[10], io[11], io[12] };
 	m->radius = radius > 0.0f ? radius : 0.0f;
-	m->category = category;
-	m->mask = mask;
-	m->reach = 0.5f * b3Length( b3Sub( m->c2, m->c1 ) ) + m->radius;
-	if ( radius > 0.0f && soft == 0 )
-		c->firm[c->firmCount++] = i;
 	m->p = t.p;
 	m->q = t.q;
 	m->built = t;
@@ -1929,12 +1921,10 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 	m->c1 = ( b3Vec3 ){ io[7], io[8], io[9] };
 	m->c2 = ( b3Vec3 ){ io[10], io[11], io[12] };
 	m->radius = radius;
-	m->reach = 0.5f * b3Length( b3Sub( m->c2, m->c1 ) ) + radius;
-	m->category = category;
-	m->mask = mask;
 	m->fa = fa;
 	m->fb = fb.q;
 	m->target = m->styled = b3Quat_identity;
+	m->firstPass = -1;
 	m->sprung = hertz > 0.0f;
 	m->p = t.p;
 	m->q = t.q;
@@ -2010,15 +2000,16 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_ignore_own( rdChains* c, int link, int other,
 	fd.base.bodyIdA = c->bodies[link];
 	fd.base.bodyIdB = c->bodies[other];
 	c->pairs[c->pairCount] = b3CreateFilterJoint( c->world->id, &fd );
-	rdChainPass* pass = c->pass + c->pairCount;
-	*pass = ( rdChainPass ){ link, other, FLT_MAX };
 	if ( keep != 0 )
 	{
-		const rdChainAim *l = c->aim + link, *o = c->aim + other;
+		rdChainAim* l = c->aim + link;
+		const rdChainAim* o = c->aim + other;
 		b3Vec3 onLink, onOther;
-		chainClosestPoints( b3Add( l->p, b3RotateVector( l->q, l->c1 ) ), b3Add( l->p, b3RotateVector( l->q, l->c2 ) ),
-							b3Add( o->p, b3RotateVector( o->q, o->c1 ) ), b3Add( o->p, b3RotateVector( o->q, o->c2 ) ), &onLink, &onOther );
-		pass->deep = b3MaxFloat( 0.0f, l->radius + o->radius - b3Length( b3Sub( onLink, onOther ) ) );
+		chainClosestPoints( b3TransformPoint( l->built, l->c1 ), b3TransformPoint( l->built, l->c2 ), b3TransformPoint( o->built, o->c1 ),
+							b3TransformPoint( o->built, o->c2 ), &onLink, &onOther );
+		float deep = b3MaxFloat( 0.0f, l->radius + o->radius - b3Length( b3Sub( onLink, onOther ) ) );
+		c->passes[c->passCount] = ( rdChainPass ){ other, l->firstPass, deep };
+		l->firstPass = c->passCount++;
 	}
 	return c->pairCount++;
 }
@@ -2070,15 +2061,6 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_tune( rdChains* c, int first, int count )
 // A turn out of one collider at most (rad): deep in it the straight-line estimate says far more than a turn can do.
 #define RD_CHAIN_AIM_TURN 0.5f
 
-// How deep link `link`'s aim may go into body `other`: 0, or what a pass between them allows.
-static float chainPassDepth( const rdChains* c, int link, int other )
-{
-	for ( int k = 0; k < c->pairCount; ++k )
-		if ( c->pass[k].link == link && c->pass[k].other == other )
-			return c->pass[k].deep;
-	return 0.0f;
-}
-
 // The side of collider `o` that link `m` was built on: the unit direction away from its axis, turned with it since.
 static b3Vec3 chainBuiltSide( const rdChainAim* m, const rdChainAim* o )
 {
@@ -2088,21 +2070,14 @@ static b3Vec3 chainBuiltSide( const rdChainAim* m, const rdChainAim* o )
 	return b3Normalize( b3RotateVector( o->q, b3InvRotateVector( o->built.q, b3Sub( onLink, onOther ) ) ) );
 }
 
-// Keeps every spring's aim out of the set's firm colliders, as they stand after the coming step: a spring that pulled its
-// link into a body fought the contact there, and one as stiff as the contact won (a short lock pointing into her back as
-// she looked up). The styled shape is laid out from the drivers down, each link turned about its joint out of what it is
-// in; its target is turned likewise. It is a continuous function of the pose alone, so nothing the links do comes back into
-// it. Links in nothing keep the target they were given.
+// Keeps every spring's aim out of the colliders its link lay in as built (no deeper than it was built), as they stand
+// after the coming step: it has no contact with them, and passed them for good as the styled shape turned into them (a lock
+// on her back as she looks up). The styled shape is laid out from the drivers down, each link turned about its joint out of
+// what it is in; its target is turned likewise. It follows from the pose alone, so nothing the links do comes back into it.
+// What a link did not touch as built the contact keeps it out of; aimed round that as well, skirts jerked as she sat down.
 static void chainAim( rdChains* c )
 {
-	for ( int k = 0; k < c->firmCount; ++k )
-	{
-		rdChainAim* o = c->aim + c->firm[k];
-		o->a = b3Add( o->p, b3RotateVector( o->q, o->c1 ) );
-		o->b = b3Add( o->p, b3RotateVector( o->q, o->c2 ) );
-		o->mid = b3MulSV( 0.5f, b3Add( o->a, o->b ) );
-	}
-	for ( int i = 0; i < c->count; ++i )
+	for ( int i = 0; c->passCount > 0 && i < c->count; ++i )
 	{
 		rdChainAim* m = c->aim + i;
 		if ( !c->isLink[i] )
@@ -2114,28 +2089,19 @@ static void chainAim( rdChains* c )
 		b3Quat turn = b3Quat_identity;
 		bool turned = false, moved = m->sprung;
 		float half = b3MaxFloat( 0.5f * b3Length( m->c2 ), 1.0e-4f );
-		b3Vec3 a = b3Add( m->p, b3RotateVector( m->q, m->c1 ) ), b = b3Add( m->p, b3RotateVector( m->q, m->c2 ) );
 		for ( int round = 0; moved && round < RD_CHAIN_AIM_ROUNDS; ++round )
 		{
 			moved = false;
-			for ( int k = 0; k < c->firmCount; ++k )
+			for ( int k = m->firstPass; k >= 0; k = c->passes[k].next )
 			{
-				const rdChainAim* o = c->aim + c->firm[k];
-				if ( ( o->category & m->mask ) == 0 || ( m->category & o->mask ) == 0 )
-					continue;
-				b3Vec3 apart = b3Sub( b3MulSV( 0.5f, b3Add( a, b ) ), o->mid );
-				float far = m->reach + o->reach;
-				if ( b3Dot( apart, apart ) > far * far )
-					continue;
+				const rdChainAim* o = c->aim + c->passes[k].other;
 				float both = m->radius + o->radius;
+				b3Vec3 a = b3Add( m->p, b3RotateVector( m->q, m->c1 ) ), b = b3Add( m->p, b3RotateVector( m->q, m->c2 ) );
 				b3Vec3 onLink, onOther;
-				chainClosestPoints( a, b, o->a, o->b, &onLink, &onOther );
+				chainClosestPoints( a, b, b3Add( o->p, b3RotateVector( o->q, o->c1 ) ), b3Add( o->p, b3RotateVector( o->q, o->c2 ) ), &onLink, &onOther );
 				b3Vec3 n = b3Sub( onLink, onOther );
 				float gap = b3Length( n );
 				if ( gap >= both )
-					continue;
-				float allowed = chainPassDepth( c, i, c->firm[k] );
-				if ( allowed == FLT_MAX )
 					continue;
 				// Out is away from the collider's axis, and the more so the deeper they meet the side the link was built on (a
 				// panel in front of a thigh lies on top of it as it comes up): the axis may come past the styled shape.
@@ -2144,7 +2110,7 @@ static void chainAim( rdChains* c )
 				if ( length < 1.0e-6f )
 					continue;
 				out = b3MulSV( 1.0f / length, out );
-				float depth = both - allowed - b3Dot( n, out );
+				float depth = both - c->passes[k].deep - b3Dot( n, out );
 				// About its joint, by as much as takes the place they meet at out of it; less, the more end-on or the nearer the
 				// joint that is: there a turn does not help, and one of full size would go one way or the other by a hair.
 				b3Vec3 arm = b3Sub( onLink, m->p ), axis = b3Cross( arm, out );
@@ -2154,8 +2120,6 @@ static void chainAim( rdChains* c )
 				b3Quat q = b3MakeQuatFromAxisAngle( b3MulSV( 1.0f / lever, axis ), b3MinFloat( depth / away, RD_CHAIN_AIM_TURN ) * lever / away );
 				turn = b3MulQuat( q, turn );
 				m->q = b3NormalizeQuat( b3MulQuat( q, m->q ) );
-				a = b3Add( m->p, b3RotateVector( m->q, m->c1 ) );
-				b = b3Add( m->p, b3RotateVector( m->q, m->c2 ) );
 				turned = moved = true;
 			}
 		}

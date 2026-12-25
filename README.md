@@ -146,11 +146,11 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   below. Box3D itself only distinguishes static from non-static contacts: the soft class is a local modification (see
   Engine notes). What touches a collider as built is part of the styled shape and stays where it is: the link is only as
   thick as its place there leaves room for, and one with its axis inside the collider has no contact with it.
-- The springs do not pull a link into a collider: each step the styled shape is laid out from the drivers' coming
-  frames, and every link's aim is turned about its joint out of the set's colliders (the soft ones and those it ignores
-  aside), or no deeper into one than it was built, toward the side it was built on. The turn is a continuous function of
-  the pose alone: it takes the colliders in their order, and fades where turning does not help (one met end-on, or a
-  joint that lies inside). A link built close to a collider's axis is therefore pushed little as the two come nearer.
+- The springs do not pull a link deeper into a collider it lay in as built, and has no contact with, than it was built:
+  each step the styled shape is laid out from the drivers' coming frames, and the link's aim is turned about its joint out
+  of that collider, toward the side it was built on (a lock on her back as she looks up). The turn is a function of the
+  pose alone; it fades where turning does not help (one met end-on, or a joint that lies inside). A link built close to a
+  collider's axis is therefore pushed little as the two come nearer.
 - Failed joints: under accelerations beyond what the solver resolves at the world's substeps (a fling at about 20 g on
   millimetre links) a chain of short stiff links can run away into a spin that never settles. A chain with a link
   `CHAIN_BREAK_DISTANCE` (5 cm) off its joint anchor (or a non-finite state) is placed back in the shape its bones are
