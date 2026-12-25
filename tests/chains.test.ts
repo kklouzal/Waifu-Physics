@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as THREE from "three";
-import { CHAIN_MASS_RATIO, ChainRig, ChainSet, loadPhysicsEngine, worldProfile, PhysicsInputError, type ChainDef, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld, type WorldOptions } from "../src/index.js";
+import { CHAIN_MASS_RATIO, ChainRig, ChainSet, loadPhysicsEngine, worldProfile, PhysicsInputError, segmentDistance, type ChainDef, type ChainLinkParams, type PhysicsEngine, type PhysicsWorld, type WorldOptions } from "../src/index.js";
 import { engine, wasm } from "./engine.js";
 
 const DT = 1 / 60;
@@ -246,21 +246,66 @@ test("contacts: links pressed onto a collider by their springs (a skirt held in 
   }
 });
 
-test("contacts: what touches a collider as built keeps its styled place, and is still kept out when the collider comes nearer", async () => {
+test("contacts: what is in or against a collider as built keeps its styled place, and is pushed as soon as the collider comes nearer", async () => {
   const e = await engine();
-  // Link axis at x = 0, radius 20 mm; collider radius 40 mm with its axis at x: 48 leaves 8 mm of room, 30 none.
-  for (const [x, room] of [[0.048, 0.008], [0.03, 0]] as const) {
+  // Link axis at x = 0, radius 20 mm; collider radius 40 mm with its axis at x: 12 mm deep in the link, the axis 10 and 28 mm inside (that one comes past the link's own).
+  // The nearer its joints lie to the collider's axis, the less a turn can do for it: that one is pushed a little only.
+  for (const [x, pushed] of [[0.048, 0.015], [0.03, 0.015], [0.012, 0.003]] as const) {
     const { rig, w, c, holder } = hangingWithCollider(e, new THREE.Vector3(x, -0.12, 0), 0.02, { sag: 0.1, zeta: 0.5 });
     const styled = c.bones.map((b) => b.getWorldPosition(new THREE.Vector3()));
     const off = () => Math.max(...c.bones.map((b, i) => b.getWorldPosition(new THREE.Vector3()).distanceTo(styled[i]!)));
     for (let i = 0; i < 120; i++) step(rig, w, c.root);
-    assert.ok(off() < 0.0005, `${room} m of room: ${off()} m off its place at rest`);
+    assert.ok(off() < 0.0005, `collider at ${x} m: ${off()} m off its place at rest`);
+    // Evenly, to the side it was built on: also as the collider's axis comes past the link's.
+    const tip = () => c.bones.at(-1)!.localToWorld(c.tail.clone()), track = [tip()];
     for (let i = 0; i < 240; i++) {
       holder.position.x = Math.max(x - 0.02, x - i * 0.0005);
       step(rig, w, c.root);
+      track.push(tip());
     }
-    if (room) assert.ok(off() > 0.01, `pushed aside by ${off()} m as the collider comes 20 mm nearer`);
-    else assert.ok(off() < 0.0005, `passed through, ${off()} m off its place`);
+    assert.ok(off() > pushed, `collider at ${x} m: pushed aside by ${off()} m as it comes 20 mm nearer`);
+    const ways = track.slice(1).map((p, i) => p.clone().sub(track[i]!)), jerk = Math.max(...ways.slice(1).map((v, i) => v.distanceTo(ways[i]!)));
+    assert.ok(jerk < 0.0015, `collider at ${x} m: the tip jerks by ${jerk} m`);
+    rig.dispose();
+    w.dispose();
+  }
+});
+
+test("contacts: a stiff strand whose styled place turns into a collider lies on it, still, and hangs as styled again after", async () => {
+  const e = await engine();
+  // As stiff as the contact (sag 0.02) and softer; a chest 100 mm thick beside it, frictionless, 40 mm clear of it as built.
+  for (const sag of [0.02, 0.2]) {
+    const w = world(e, 16), c = chain(2, 0.052, [0, -1, 0]), chest = new THREE.Object3D();
+    chest.position.set(0.15, 1.41, 0);
+    const base = new THREE.Object3D();
+    c.root.position.set(0, 1.5, 0);
+    base.add(c.root, chest);
+    base.updateMatrixWorld(true);
+    const rig = new ChainRig(w, [{ parent: c.root, bones: c.bones, restLocal: c.bones.map((b) => b.quaternion.clone()), tail: c.tail, links: c.bones.map(() => params({ mask: 1 | 16, radius: 0.01, sag, zeta: 0.35 })) }],
+      [{ bone: chest, c1: new THREE.Vector3(0, 0, -0.1), c2: new THREE.Vector3(0, 0, 0.1), radius: 0.1, category: 16, mask: 8, friction: 0 }], [], { maxHertz: 120 });
+    const depth = () => {
+      base.updateMatrixWorld(true);
+      return Math.max(...c.bones.map((b) => 0.11 - segmentDistance(b.localToWorld(new THREE.Vector3(0, -0.01, 0)), b.localToWorld(new THREE.Vector3(0, -0.042, 0)), new THREE.Vector3(0.15, 1.41, -0.1), new THREE.Vector3(0.15, 1.41, 0.1))));
+    };
+    const turned = () => Math.max(...c.bones.map((b) => b.quaternion.angleTo(new THREE.Quaternion())));
+    const settle = (angle: number) => {
+      let last = new THREE.Vector3(), way = 0;
+      for (let i = 0; i < 240; i++) {
+        c.root.rotation.z += THREE.MathUtils.clamp(angle - c.root.rotation.z, -0.02, 0.02);
+        step(rig, w, base);
+        const p = c.bones.at(-1)!.localToWorld(c.tail.clone());
+        if (i > 200) way = Math.max(way, p.distanceTo(last));
+        last = p;
+      }
+      return way;
+    };
+    settle(0);
+    const still = settle(0.9);
+    assert.ok(turned() > 0.2, `sag ${sag}: it is held aside, by ${turned()} rad`);
+    assert.ok(depth() < 0.004, `sag ${sag}: ${depth()} m deep`);
+    assert.ok(still < 0.00005, `sag ${sag}: it lies still, ${still} m in a step`);
+    settle(0);
+    assert.ok(turned() < 0.02, `sag ${sag}: as styled again, ${turned()} rad off`);
     rig.dispose();
     w.dispose();
   }
@@ -777,7 +822,7 @@ function softContactRun(e: PhysicsEngine, options: WorldOptions, softContact: bo
   };
   place(0.06);
   for (let k = 0; k < colliders; k++) set.addDriver(frames.subarray(k * 7, k * 7 + 7), { c1: [0, 0, -0.05], c2: [0, 0, 0.05], radius: 0.03 }, { category: 16, mask: 8 }, undefined, softContact);
-  const link = set.addLink({ parent: anchor, frame: [0, 1, 0, 0, 0, 0, 1], c1: [0, 0, 0], c2: [0, -0.2, 0], radius: 0.02, density: 200, friction: 0.3, linearDamping: 0, angularDamping: 0, gravityScale: floor ? 1 : 0, frameA: identity, frameB: identity, cone: 1.5, twistLo: -0.2, twistHi: 0.2, hertz: 8, dampingRatio: 0.5, force: null, sleepThreshold: 0, category: 8, mask: 1 | 4 | 16 });
+  const link = set.addLink({ parent: anchor, frame: [0, 1, 0, 0, 0, 0, 1], c1: [0, 0, 0], c2: [0, -0.2, 0], radius: 0.02, density: 200, friction: 0.3, linearDamping: 0, angularDamping: 0, gravityScale: floor ? 1 : 0, frameA: identity, frameB: identity, cone: 1.5, twistLo: -0.2, twistHi: 0.2, hertz: 0, dampingRatio: 0.5, force: [4, 0, 0], sleepThreshold: 0, category: 8, mask: 1 | 4 | 16 });
   let prop = -1;
   if (floor) {
     w.addStaticBox([0, 0.7, 0, 0, 0, 0, 1], [1, 0.05, 1], 0.8);

@@ -14,10 +14,11 @@ import { BODY_STATE_FLOATS, checkCode, FRAME_FLOATS, PhysicsInputError, type Phy
 /** Floats per body in the set's I/O buffer (a full body state). */
 export const CHAIN_IO_FLOATS = 13;
 /**
- * Floats per link in a tune: spring hertz, spring damping ratio, linear damping, angular damping, gravity scale, and
- * the spring's target rotation (x y z w; joint frame B relative to frame A, identity: the rest pose).
+ * Floats per link in a tune: spring hertz, spring damping ratio, linear damping, angular damping, gravity scale,
+ * the spring's target rotation (x y z w; joint frame B relative to frame A, identity: the rest pose), and the styled one
+ * (the same without the turn that makes up for the sag): the shape each step keeps clear of the colliders.
  */
-export const DRIVE_TUNE_FLOATS = 9;
+export const DRIVE_TUNE_FLOATS = 13;
 /** Floats per link in a local-rotation read: x y z w and an awake flag. */
 export const LOCAL_FLOATS = 5;
 
@@ -206,8 +207,8 @@ export class ChainSet {
   }
 
   /** Disables collision between link `link` and body `other` of this set, e.g. a collider driver (uses a pair slot). */
-  ignoreOwn(link: number, other: number): number {
-    return checkCode("chains ignoreOwn", this.live().call("rd_chains_ignore_own", this.handle, link, other));
+  ignoreOwn(link: number, other: number, keep = false): number {
+    return checkCode("chains ignoreOwn", this.live().call("rd_chains_ignore_own", this.handle, link, other, keep ? 1 : 0));
   }
 
   /** Disables collision between link `link` and body `body` of the world's own table (uses a pair slot). */
@@ -217,7 +218,7 @@ export class ChainSet {
 
   /**
    * Drives of links [first, first + count): `drives` holds DRIVE_TUNE_FLOATS per link (spring hertz, spring
-   * damping ratio, linear damping, angular damping, gravity scale, spring target rotation x y z w).
+   * damping ratio, linear damping, angular damping, gravity scale, spring target rotation x y z w, styled rotation).
    */
   tune(first: number, count: number, drives: Float32Array): void {
     const e = this.live();

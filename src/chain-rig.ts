@@ -744,7 +744,7 @@ export class ChainRig {
         if (!(collider >= 0 && collider < this.colliderCount)) throw new Error(`chain rig: ${bone.name} ignores collider ${collider} of ${this.colliderCount}`);
         this.set.ignoreOwn(body, this.firstCollider + collider);
       }
-      for (const collider of passes) this.set.ignoreOwn(body, this.firstCollider + collider);
+      for (const collider of passes) this.set.ignoreOwn(body, this.firstCollider + collider, true);
       parentBody = body;
     }
   }
@@ -813,6 +813,7 @@ export class ChainRig {
       this.drives[d + 6] = q1.y;
       this.drives[d + 7] = q1.z;
       this.drives[d + 8] = q1.w;
+      l.restOffset.toArray(this.drives, d + 9);
     });
     if (this.links.length) this.set.tune(this.firstLink, this.links.length, this.drives);
   }

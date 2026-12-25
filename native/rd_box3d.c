@@ -1509,6 +1509,31 @@ typedef struct rdChainRef
 	int index;
 } rdChainRef;
 
+// What a body's springs aim by (chainAim), beside what Box3D holds.
+typedef struct rdChainAim
+{
+	// The contact capsule (body-local; radius 0: none), half its length with an end, and filter bits.
+	b3Vec3 c1, c2;
+	float radius, reach;
+	uint32_t category, mask;
+	// Links: joint frames, the spring's target (rd_chains_tune) and the styled turn in it (without the sag it makes up for).
+	b3Transform fa;
+	b3Quat fb, target, styled;
+	bool sprung, turned;
+	// Where the coming step takes a driver, or where a link's spring aims it from there; a collider's capsule in the world and its middle.
+	b3Vec3 p, a, b, mid;
+	b3Quat q;
+	// Where the body was built.
+	b3Transform built;
+} rdChainAim;
+
+// A link and a body of its set that do not collide, and how deep the link's aim may go into it (m, FLT_MAX: anyhow).
+typedef struct rdChainPass
+{
+	int link, other;
+	float deep;
+} rdChainPass;
+
 typedef struct rdChains
 {
 	rdWorld* world;
@@ -1527,6 +1552,10 @@ typedef struct rdChains
 	// Per body: the joint anchor in the parent body (links), and the link shape's user data.
 	float* anchor;
 	rdChainRef* refs;
+	rdChainAim* aim;
+	rdChainPass* pass; // Per pair slot (rd_chains_ignore_own).
+	int* firm; // The drivers links meet with the regular contact, in their order.
+	int firmCount;
 } rdChains;
 
 static bool chainRoundShape( b3ShapeId shape, b3Vec3* a, b3Vec3* b, float* radius );
@@ -1674,6 +1703,9 @@ static void chainsFree( rdChains* c )
 	free( c->io );
 	free( c->anchor );
 	free( c->refs );
+	free( c->aim );
+	free( c->pass );
+	free( c->firm );
 	free( c );
 }
 
@@ -1698,8 +1730,11 @@ EMSCRIPTEN_KEEPALIVE rdChains* rd_chains_create( rdWorld* w, int capacity, int p
 	// At least RD_CHAIN_IO_MIN_SLOTS slots: rd_chains_add_link reads its definition from the first four.
 	c->io = calloc( (size_t)( capacity > RD_CHAIN_IO_MIN_SLOTS ? capacity : RD_CHAIN_IO_MIN_SLOTS ) * RD_CHAIN_IO_FLOATS, sizeof( float ) );
 	c->anchor = calloc( (size_t)capacity * 3, sizeof( float ) );
+	c->aim = calloc( (size_t)capacity, sizeof( rdChainAim ) );
+	c->firm = calloc( (size_t)capacity, sizeof( int ) );
+	c->pass = calloc( (size_t)( pairCapacity > 0 ? pairCapacity : 1 ), sizeof( rdChainPass ) );
 	c->refs = calloc( (size_t)capacity, sizeof( rdChainRef ) );
-	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io || !c->anchor || !c->refs )
+	if ( !c->bodies || !c->isLink || !c->parent || !c->joints || !c->force || !c->pairs || !c->io || !c->anchor || !c->refs || !c->aim || !c->pass || !c->firm )
 	{
 		chainsFree( c );
 		return NULL;
@@ -1774,6 +1809,18 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_driver( rdChains* c, uint32_t category, u
 	c->bodies[i] = id;
 	c->isLink[i] = 0;
 	c->parent[i] = -1;
+	rdChainAim* m = c->aim + i;
+	m->c1 = ( b3Vec3 ){ io[7], io[8], io[9] };
+	m->c2 = ( b3Vec3 ){ io[10], io[11], io[12] };
+	m->radius = radius > 0.0f ? radius : 0.0f;
+	m->category = category;
+	m->mask = mask;
+	m->reach = 0.5f * b3Length( b3Sub( m->c2, m->c1 ) ) + m->radius;
+	if ( radius > 0.0f && soft == 0 )
+		c->firm[c->firmCount++] = i;
+	m->p = t.p;
+	m->q = t.q;
+	m->built = t;
 	return i;
 }
 
@@ -1878,6 +1925,20 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 	c->anchor[3 * i] = fa.p.x;
 	c->anchor[3 * i + 1] = fa.p.y;
 	c->anchor[3 * i + 2] = fa.p.z;
+	rdChainAim* m = c->aim + i;
+	m->c1 = ( b3Vec3 ){ io[7], io[8], io[9] };
+	m->c2 = ( b3Vec3 ){ io[10], io[11], io[12] };
+	m->radius = radius;
+	m->reach = 0.5f * b3Length( b3Sub( m->c2, m->c1 ) ) + radius;
+	m->category = category;
+	m->mask = mask;
+	m->fa = fa;
+	m->fb = fb.q;
+	m->target = m->styled = b3Quat_identity;
+	m->sprung = hertz > 0.0f;
+	m->p = t.p;
+	m->q = t.q;
+	m->built = t;
 	c->force[3 * i] = io[38];
 	c->force[3 * i + 1] = io[39];
 	c->force[3 * i + 2] = io[40];
@@ -1935,9 +1996,9 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_ignore( rdChains* c, int link, int body )
 	return c->pairCount++;
 }
 
-// Disables collision between link `link` and body `other` of this set (a collider driver its rest pose overlaps).
-// Uses a pair slot.
-EMSCRIPTEN_KEEPALIVE int rd_chains_ignore_own( rdChains* c, int link, int other )
+// Disables collision between link `link` and body `other` of this set (a collider driver its rest pose overlaps); with
+// keep != 0 the link's aim still goes no deeper into it than the link is now. Uses a pair slot.
+EMSCRIPTEN_KEEPALIVE int rd_chains_ignore_own( rdChains* c, int link, int other, int keep )
 {
 	if ( c == NULL )
 		return RD_ERR_STATE;
@@ -1949,11 +2010,23 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_ignore_own( rdChains* c, int link, int other 
 	fd.base.bodyIdA = c->bodies[link];
 	fd.base.bodyIdB = c->bodies[other];
 	c->pairs[c->pairCount] = b3CreateFilterJoint( c->world->id, &fd );
+	rdChainPass* pass = c->pass + c->pairCount;
+	*pass = ( rdChainPass ){ link, other, FLT_MAX };
+	if ( keep != 0 )
+	{
+		const rdChainAim *l = c->aim + link, *o = c->aim + other;
+		b3Vec3 onLink, onOther;
+		chainClosestPoints( b3Add( l->p, b3RotateVector( l->q, l->c1 ) ), b3Add( l->p, b3RotateVector( l->q, l->c2 ) ),
+							b3Add( o->p, b3RotateVector( o->q, o->c1 ) ), b3Add( o->p, b3RotateVector( o->q, o->c2 ) ), &onLink, &onOther );
+		pass->deep = b3MaxFloat( 0.0f, l->radius + o->radius - b3Length( b3Sub( onLink, onOther ) ) );
+	}
 	return c->pairCount++;
 }
 
 // Drives of links [first, first + count): io[13 i ..] spring hertz, spring damping ratio, linear damping, angular
-// damping (1/s), gravity scale, spring target rotation x y z w (joint frame B relative to frame A; unit). Validated first.
+// damping (1/s), gravity scale, spring target rotation x y z w (joint frame B relative to frame A; unit), and the styled
+// rotation in it (the same without the turn that makes up for the sag: the shape the aim keeps clear, chainAim).
+// Validated first.
 EMSCRIPTEN_KEEPALIVE int rd_chains_tune( rdChains* c, int first, int count )
 {
 	if ( !chainOk( c, first, count ) )
@@ -1963,26 +2036,136 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_tune( rdChains* c, int first, int count )
 		const float* d = c->io + RD_CHAIN_IO_FLOATS * i;
 		if ( !c->isLink[i] )
 			return RD_ERR_INDEX;
-		if ( !allFinite( d, 9 ) )
+		if ( !allFinite( d, 13 ) )
 			return RD_ERR_NONFINITE;
 		if ( d[0] < 0.0f || d[1] < 0.0f || d[2] < 0.0f || d[3] < 0.0f )
 			return RD_ERR_PARAM;
 		float n2 = d[5] * d[5] + d[6] * d[6] + d[7] * d[7] + d[8] * d[8];
-		if ( n2 < 0.98f || n2 > 1.02f )
+		float s2 = d[9] * d[9] + d[10] * d[10] + d[11] * d[11] + d[12] * d[12];
+		if ( n2 < 0.98f || n2 > 1.02f || s2 < 0.98f || s2 > 1.02f )
 			return RD_ERR_QUAT;
 	}
 	for ( int i = first; i < first + count; ++i )
 	{
 		const float* d = c->io + RD_CHAIN_IO_FLOATS * i;
+		rdChainAim* m = c->aim + i;
+		m->target = b3NormalizeQuat( ( b3Quat ){ { d[5], d[6], d[7] }, d[8] } );
+		m->styled = b3NormalizeQuat( ( b3Quat ){ { d[9], d[10], d[11] }, d[12] } );
+		m->sprung = d[0] > 0.0f;
+		m->turned = false;
 		b3SphericalJoint_EnableSpring( c->joints[i], d[0] > 0.0f );
 		b3SphericalJoint_SetSpringHertz( c->joints[i], d[0] );
 		b3SphericalJoint_SetSpringDampingRatio( c->joints[i], d[1] );
-		b3SphericalJoint_SetTargetRotation( c->joints[i], b3NormalizeQuat( ( b3Quat ){ { d[5], d[6], d[7] }, d[8] } ) );
+		b3SphericalJoint_SetTargetRotation( c->joints[i], m->target );
 		b3Body_SetLinearDamping( c->bodies[i], d[2] );
 		b3Body_SetAngularDamping( c->bodies[i], d[3] );
 		b3Body_SetGravityScale( c->bodies[i], d[4] );
 	}
 	return 0;
+}
+
+// Times a link's aim is turned out of the colliders it is in, each in its turn, in a step. In their order, not the deepest
+// first: between two bodies that is one and the other by turns, and the aim leapt with it.
+#define RD_CHAIN_AIM_ROUNDS 3
+// A turn out of one collider at most (rad): deep in it the straight-line estimate says far more than a turn can do.
+#define RD_CHAIN_AIM_TURN 0.5f
+
+// How deep link `link`'s aim may go into body `other`: 0, or what a pass between them allows.
+static float chainPassDepth( const rdChains* c, int link, int other )
+{
+	for ( int k = 0; k < c->pairCount; ++k )
+		if ( c->pass[k].link == link && c->pass[k].other == other )
+			return c->pass[k].deep;
+	return 0.0f;
+}
+
+// The side of collider `o` that link `m` was built on: the unit direction away from its axis, turned with it since.
+static b3Vec3 chainBuiltSide( const rdChainAim* m, const rdChainAim* o )
+{
+	b3Vec3 onLink, onOther;
+	chainClosestPoints( b3TransformPoint( m->built, m->c1 ), b3TransformPoint( m->built, m->c2 ), b3TransformPoint( o->built, o->c1 ),
+						b3TransformPoint( o->built, o->c2 ), &onLink, &onOther );
+	return b3Normalize( b3RotateVector( o->q, b3InvRotateVector( o->built.q, b3Sub( onLink, onOther ) ) ) );
+}
+
+// Keeps every spring's aim out of the set's firm colliders, as they stand after the coming step: a spring that pulled its
+// link into a body fought the contact there, and one as stiff as the contact won (a short lock pointing into her back as
+// she looked up). The styled shape is laid out from the drivers down, each link turned about its joint out of what it is
+// in; its target is turned likewise. It is a continuous function of the pose alone, so nothing the links do comes back into
+// it. Links in nothing keep the target they were given.
+static void chainAim( rdChains* c )
+{
+	for ( int k = 0; k < c->firmCount; ++k )
+	{
+		rdChainAim* o = c->aim + c->firm[k];
+		o->a = b3Add( o->p, b3RotateVector( o->q, o->c1 ) );
+		o->b = b3Add( o->p, b3RotateVector( o->q, o->c2 ) );
+		o->mid = b3MulSV( 0.5f, b3Add( o->a, o->b ) );
+	}
+	for ( int i = 0; i < c->count; ++i )
+	{
+		rdChainAim* m = c->aim + i;
+		if ( !c->isLink[i] )
+			continue;
+		const rdChainAim* up = c->aim + c->parent[i];
+		b3Quat frame = b3MulQuat( up->q, m->fa.q );
+		m->p = b3Add( up->p, b3RotateVector( up->q, m->fa.p ) );
+		m->q = b3MulQuat( b3MulQuat( frame, m->styled ), b3Conjugate( m->fb ) );
+		b3Quat turn = b3Quat_identity;
+		bool turned = false, moved = m->sprung;
+		float half = b3MaxFloat( 0.5f * b3Length( m->c2 ), 1.0e-4f );
+		b3Vec3 a = b3Add( m->p, b3RotateVector( m->q, m->c1 ) ), b = b3Add( m->p, b3RotateVector( m->q, m->c2 ) );
+		for ( int round = 0; moved && round < RD_CHAIN_AIM_ROUNDS; ++round )
+		{
+			moved = false;
+			for ( int k = 0; k < c->firmCount; ++k )
+			{
+				const rdChainAim* o = c->aim + c->firm[k];
+				if ( ( o->category & m->mask ) == 0 || ( m->category & o->mask ) == 0 )
+					continue;
+				b3Vec3 apart = b3Sub( b3MulSV( 0.5f, b3Add( a, b ) ), o->mid );
+				float far = m->reach + o->reach;
+				if ( b3Dot( apart, apart ) > far * far )
+					continue;
+				float both = m->radius + o->radius;
+				b3Vec3 onLink, onOther;
+				chainClosestPoints( a, b, o->a, o->b, &onLink, &onOther );
+				b3Vec3 n = b3Sub( onLink, onOther );
+				float gap = b3Length( n );
+				if ( gap >= both )
+					continue;
+				float allowed = chainPassDepth( c, i, c->firm[k] );
+				if ( allowed == FLT_MAX )
+					continue;
+				// Out is away from the collider's axis, and the more so the deeper they meet the side the link was built on (a
+				// panel in front of a thigh lies on top of it as it comes up): the axis may come past the styled shape.
+				b3Vec3 out = b3MulAdd( n, both - gap, chainBuiltSide( m, o ) );
+				float length = b3Length( out );
+				if ( length < 1.0e-6f )
+					continue;
+				out = b3MulSV( 1.0f / length, out );
+				float depth = both - allowed - b3Dot( n, out );
+				// About its joint, by as much as takes the place they meet at out of it; less, the more end-on or the nearer the
+				// joint that is: there a turn does not help, and one of full size would go one way or the other by a hair.
+				b3Vec3 arm = b3Sub( onLink, m->p ), axis = b3Cross( arm, out );
+				float lever = b3Length( axis ), away = b3MaxFloat( b3Length( arm ), half );
+				if ( depth <= 1.0e-5f || lever < 1.0e-6f )
+					continue;
+				b3Quat q = b3MakeQuatFromAxisAngle( b3MulSV( 1.0f / lever, axis ), b3MinFloat( depth / away, RD_CHAIN_AIM_TURN ) * lever / away );
+				turn = b3MulQuat( q, turn );
+				m->q = b3NormalizeQuat( b3MulQuat( q, m->q ) );
+				a = b3Add( m->p, b3RotateVector( m->q, m->c1 ) );
+				b = b3Add( m->p, b3RotateVector( m->q, m->c2 ) );
+				turned = moved = true;
+			}
+		}
+		if ( !turned && !m->turned )
+			continue;
+		// The turn, in joint frame A.
+		b3Quat local = b3MulQuat( b3InvMulQuat( frame, turn ), frame );
+		b3SphericalJoint_SetTargetRotation( c->joints[i], turned ? b3NormalizeQuat( b3MulQuat( local, m->target ) ) : m->target );
+		m->turned = turned;
+	}
 }
 
 // Moves drivers [first, first + count) toward the frames at io[13 i] over timeStep (with matching velocities),
@@ -2008,7 +2191,10 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_track( rdChains* c, int first, int count, flo
 		readFrame( c->io + RD_CHAIN_IO_FLOATS * i, &t );
 		b3WorldTransform target = { t.p, t.q };
 		b3Body_SetTargetTransform( c->bodies[i], target, timeStep, true );
+		c->aim[i].p = t.p;
+		c->aim[i].q = t.q;
 	}
+	chainAim( c );
 	if ( c->forceCount > 0 )
 	{
 		for ( int i = 0; i < c->count; ++i )
