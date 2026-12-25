@@ -55,6 +55,12 @@ export const CHAIN_SAG_COMPENSATION = 0.6;
 export const CHAIN_DRIVE_HEADROOM = 0.8;
 /** Drivers continue their last sampled motion at most this long (s) before or after the samples (a long frame). */
 export const CHAIN_MAX_EXTRAPOLATION = 0.1;
+/**
+ * Largest air drag (1/s) of a link, at any damping feel. Drag pushes a link as a headwind at the pace of whatever carries
+ * it: at a walk (1.3 m/s) and from about 90 1/s on it outweighed the springs of links of a few centimetres that point into
+ * it, and they flipped from one joint limit to the other at every step.
+ */
+const CHAIN_MAX_DRAG = 60;
 /** A link with less room than this (m) beside a collider as built passes through it (ChainRig.roomAsBuilt). */
 const CHAIN_LEAST_ROOM = 0.001;
 
@@ -799,7 +805,7 @@ export class ChainRig {
       const d = DRIVE_TUNE_FLOATS * i;
       this.drives[d] = Math.min(this.maxHertz, omega / (2 * Math.PI));
       this.drives[d + 1] = Math.min(this.maxZeta, omega > 0 ? c / (2 * l.rotMass * omega) : 0);
-      this.drives[d + 2] = l.drag * damping;
+      this.drives[d + 2] = Math.min(CHAIN_MAX_DRAG, l.drag * damping);
       this.drives[d + 3] = l.angularDrag * damping;
       const g = l.gravityScale + gravity * (1 - l.gravityScale);
       this.drives[d + 4] = g;

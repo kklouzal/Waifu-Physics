@@ -126,6 +126,31 @@ test("a shaken chain stays finite and connected; feel scales the drives live", a
   w.dispose();
 });
 
+test("short links with a lot of drag, pointing ahead at a walking pace, trail steadily at any damping feel", async () => {
+  const e = await engine();
+  for (const damping of [1, 4]) {
+    const w = world(e, 16);
+    const c = chain(3, 0.012, [0, 0, 1]);
+    const rig = rigFor(w, c, { radius: 0.006, density: 900, sag: 0.08, zeta: 0.02, drag: 198, gravityScale: 0, cone: 0.35, twist: 0.09, mask: 0 });
+    rig.setFeel({ stiffness: 1, damping, gravity: 1 });
+    const last = c.bones.map((b) => b.quaternion.clone());
+    let most = 0;
+    for (let s = 0; s < 180; s++) {
+      c.root.position.z += 1.3 * DT;
+      c.root.position.y = 1.5 + 0.02 * Math.sin(2 * Math.PI * 2 * s * DT);
+      c.root.rotation.y = 0.1 * Math.sin(2 * Math.PI * s * DT);
+      step(rig, w, c.root);
+      c.bones.forEach((b, i) => {
+        if (s >= 60) most = Math.max(most, THREE.MathUtils.radToDeg(b.quaternion.angleTo(last[i]!)));
+        last[i]!.copy(b.quaternion);
+      });
+    }
+    rig.dispose();
+    w.dispose();
+    assert.ok(most < 15, `damping ${damping}: ${most.toFixed(1)} degrees in a frame`);
+  }
+});
+
 test("gravity realism blends a weightless (authored) chain toward true gravity, holding its style", async () => {
   const e = await engine();
   const droopAt = (gravity: number) => {
