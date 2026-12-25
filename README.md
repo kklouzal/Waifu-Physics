@@ -121,7 +121,8 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   strand cards and skirt panels have width).
 - Contacts the solver cannot resolve are skipped for the step (a world pre-solve callback, installed by the first
   chain set): a link's contact while its joint anchor lies inside the other shape (the posed body moved a
-  collider over the joint), and, against capsules and spheres, while the link's axis is inside the
+  collider over the joint; from 5 mm off for soft colliders and shapes outside the set: pushed that near its joint a link
+  has no lever), and, against capsules and spheres, while the link's axis is inside the
   shape and the two move at a tunnelling speed relative to each other (a body collider that passed the contact
   margin in one step). The link passes and is pushed out once shallow or slow (a settled overlap is resolved).
 - `preStep(dt, end)`: `end` is when the step ends relative to the last sample (s), from the caller's fixed-step
@@ -146,10 +147,11 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   below. Box3D itself only distinguishes static from non-static contacts: the soft class is a local modification (see
   Engine notes). What touches a collider as built is part of the styled shape and stays where it is: the link is only as
   thick as its place there leaves room for, and one with its axis inside the collider has no contact with it.
-- The springs do not pull a link deeper into a collider it lay in as built, and has no contact with, than it was built:
-  each step the styled shape is laid out from the drivers' coming frames, and the link's aim is turned about its joint out
-  of that collider, toward the side it was built on (a lock on her back as she looks up). The turn is a function of the
-  pose alone; it fades where turning does not help (one met end-on, or a joint that lies inside). A link built close to a
+- The springs do not pull a link into a regular collider it has no contact with: no deeper than it was built into one it
+  lay in as built (a lock on her back as she looks up), no deeper than its joint is in one that has come over the joint (a
+  panel lying on a thigh, which flipped through it as the contact was dropped). Each step the styled shape is laid out from
+  the drivers' coming frames, and the link's aim is turned about its joint out of that collider, toward the side it was
+  built on. The turn fades where turning does not help (one met end-on, or a joint that lies inside). A link built close to a
   collider's axis is therefore pushed little as the two come nearer.
 - Failed joints: under accelerations beyond what the solver resolves at the world's substeps (a fling at about 20 g on
   millimetre links) a chain of short stiff links can run away into a spin that never settles. A chain with a link

@@ -241,6 +241,22 @@ test("contacts: a thin strand lying along a collider is lifted by it as it rises
   w.dispose();
 });
 
+test("contacts: a strand lying on a collider stays on it as the collider comes over its joint", async () => {
+  const e = await engine();
+  // As above, but the thigh turns so far that its surface passes the strand's own joint, 4 mm off it at first.
+  const { rig, w, c, holder } = hangingWithCollider(e, new THREE.Vector3(0.044, 0, 0), 0.003);
+  for (let i = 0; i < 240; i++) {
+    holder.rotation.set(Math.PI / 2, 0, -Math.min(i * 0.005, 0.6), "ZXY");
+    step(rig, w, c.root);
+  }
+  // The contact is dropped then; the strand fell back through the thigh (straight again, 43 mm inside).
+  const m = rig.metrics();
+  assert.ok(m.deviationMax > 0.4, `turned by ${m.deviationMax} rad`);
+  assert.ok(m.penetrationAnyMax < 0.02, `${m.penetrationAnyMax} m inside`);
+  rig.dispose();
+  w.dispose();
+});
+
 test("contacts: links pressed onto a collider by their springs (a skirt held in its shape as the thigh rises) lie still on it, however stiff", async () => {
   const e = await engine();
   for (const [sag, inside] of [[0.02, 0.0035], [0.05, 0.002], [0.1, 0.0015], [0.2, 0.001]] as const) {

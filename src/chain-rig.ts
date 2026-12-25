@@ -89,6 +89,8 @@ export interface ChainLinkParams {
   cone: number;
   twist: number;
   friction: number;
+  /** No friction where this link or one below it lies in a collider as built: held back by it, it kept that one pressed deep in (a stiff lock on her back). */
+  slips?: boolean;
   category: number;
   mask: number;
   /** Bodies of the world's own table this link must not collide with (filter joints), or none. */
@@ -686,7 +688,7 @@ export class ChainRig {
         c2: c2.toArray(),
         radius,
         density: p.density,
-        friction: p.friction,
+        friction: p.slips && geo.slice(j).some((below) => below.passes.length > 0) ? 0 : p.friction,
         linearDamping: p.drag,
         angularDamping: p.angularDrag,
         gravityScale: p.gravityScale,
