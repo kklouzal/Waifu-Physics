@@ -207,10 +207,11 @@ test("contacts: a collider over a link's joint anchor is passed (it cannot be re
   assert.ok(covered.rig.metrics().deviationMax < 0.1, `covered anchor: deviation ${covered.rig.metrics().deviationMax} rad`);
   covered.rig.dispose();
   covered.w.dispose();
-  // Below the anchor, overlapping the links by 10 mm with their axis outside it: pushed out to the side, joints hold.
-  const below = hangingWithCollider(e, new THREE.Vector3(0.05, -0.12, 0), 0.02);
+  // Below the anchor, moved 10 mm into the links with their axis outside it: they are pushed out to the side, joints hold.
+  const below = hangingWithCollider(e, new THREE.Vector3(0.08, -0.12, 0), 0.02);
   stretch = 0;
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 180; i++) {
+    below.holder.position.x = Math.max(0.05, 0.08 - i * 0.001);
     step(below.rig, below.w, below.c.root);
     stretch = Math.max(stretch, below.rig.metrics().stretchMax);
   }
@@ -240,6 +241,26 @@ test("contacts: links pressed onto a collider by their springs (a skirt held in 
     assert.ok(m.deviationMax > 0.03, `sag ${sag}: pushed aside`);
     const span = new THREE.Box3().setFromPoints(track).getSize(new THREE.Vector3()).length();
     assert.ok(span < 0.00005, `sag ${sag}: moves by ${(span * 1000).toFixed(3)} mm in two seconds`);
+    rig.dispose();
+    w.dispose();
+  }
+});
+
+test("contacts: what touches a collider as built keeps its styled place, and is still kept out when the collider comes nearer", async () => {
+  const e = await engine();
+  // Link axis at x = 0, radius 20 mm; collider radius 40 mm with its axis at x: 48 leaves 8 mm of room, 30 none.
+  for (const [x, room] of [[0.048, 0.008], [0.03, 0]] as const) {
+    const { rig, w, c, holder } = hangingWithCollider(e, new THREE.Vector3(x, -0.12, 0), 0.02, { sag: 0.1, zeta: 0.5 });
+    const styled = c.bones.map((b) => b.getWorldPosition(new THREE.Vector3()));
+    const off = () => Math.max(...c.bones.map((b, i) => b.getWorldPosition(new THREE.Vector3()).distanceTo(styled[i]!)));
+    for (let i = 0; i < 120; i++) step(rig, w, c.root);
+    assert.ok(off() < 0.0005, `${room} m of room: ${off()} m off its place at rest`);
+    for (let i = 0; i < 240; i++) {
+      holder.position.x = Math.max(x - 0.02, x - i * 0.0005);
+      step(rig, w, c.root);
+    }
+    if (room) assert.ok(off() > 0.01, `pushed aside by ${off()} m as the collider comes 20 mm nearer`);
+    else assert.ok(off() < 0.0005, `passed through, ${off()} m off its place`);
     rig.dispose();
     w.dispose();
   }

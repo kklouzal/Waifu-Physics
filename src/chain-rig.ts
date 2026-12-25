@@ -55,6 +55,8 @@ export const CHAIN_SAG_COMPENSATION = 0.6;
 export const CHAIN_DRIVE_HEADROOM = 0.8;
 /** Drivers continue their last sampled motion at most this long (s) before or after the samples (a long frame). */
 export const CHAIN_MAX_EXTRAPOLATION = 0.1;
+/** A link with less room than this (m) beside a collider as built passes through it (ChainRig.roomAsBuilt). */
+const CHAIN_LEAST_ROOM = 0.001;
 
 /** Physical parameters of one link and the joint to its parent. */
 export interface ChainLinkParams {
@@ -255,6 +257,7 @@ interface DriverRec {
   c2: THREE.Vector3 | null;
   radius: number;
   category: number;
+  soft: boolean;
 }
 
 const v1 = new THREE.Vector3();
@@ -452,15 +455,21 @@ export class ChainRig {
     for (const [ci, chain] of chains.entries()) {
       if (!anchorLink[ci] && !anchorOf.has(chain.parent)) {
         anchorOf.set(chain.parent, this.drivers.length);
-        this.drivers.push({ bone: chain.parent, c1: null, c2: null, radius: 0, category: 0 });
+        this.drivers.push({ bone: chain.parent, c1: null, c2: null, radius: 0, category: 0, soft: false });
       }
     }
     this.firstCollider = this.drivers.length;
     this.colliderCount = colliders.length;
-    for (const c of colliders) this.drivers.push({ bone: c.bone, c1: c.c1, c2: c.c2, radius: c.radius, category: c.category });
+    for (const c of colliders) this.drivers.push({ bone: c.bone, c1: c.c1, c2: c.c2, radius: c.radius, category: c.category, soft: c.soft ?? false });
     const linkCount = chains.reduce((n, c) => n + c.bones.length, 0);
     const ignores = chains.reduce((n, c) => n + c.links.reduce((m, l) => m + (l.ignore?.length ?? 0) + (l.ignoreColliders?.length ?? 0), 0), 0);
-    this.set = new ChainSet(world, this.drivers.length + linkCount, pairs.length + ignores);
+    const anchorBone = (ci: number) => {
+      const at = anchorLink[ci];
+      return at ? chains[at[0]]!.bones[at[1]]! : chains[ci]!.parent;
+    };
+    const geos = chains.map((c, ci) => this.chainGeometry(c, anchorBone(ci), anchorLink[ci] !== null));
+    const passed = geos.reduce((n, g) => n + g.reduce((m, l) => m + l.passes.length, 0), 0);
+    this.set = new ChainSet(world, this.drivers.length + linkCount, pairs.length + ignores + passed);
     const frame = new Float32Array(FRAME_FLOATS);
     try {
       this.drivers.forEach((d, i) => {
@@ -468,14 +477,9 @@ export class ChainRig {
         const s = worldScale(d.bone);
         const col = i >= anchorOf.size ? colliders[i - anchorOf.size]! : null;
         const capsule = d.c1 && d.c2 ? { c1: [d.c1.x * s, d.c1.y * s, d.c1.z * s], c2: [d.c2.x * s, d.c2.y * s, d.c2.z * s], radius: d.radius } : null;
-        this.set.addDriver(frame, capsule, { category: col?.category ?? 0, mask: col?.mask ?? 0 }, col?.friction ?? 0.4, col?.soft);
+        this.set.addDriver(frame, capsule, { category: col?.category ?? 0, mask: col?.mask ?? 0 }, col?.friction ?? 0.4, d.soft);
       });
       this.firstLink = this.drivers.length;
-      const anchorBone = (ci: number) => {
-        const at = anchorLink[ci];
-        return at ? chains[at[0]]!.bones[at[1]]! : chains[ci]!.parent;
-      };
-      const geos = chains.map((c, ci) => this.chainGeometry(c, anchorBone(ci), anchorLink[ci] !== null));
       const loads = this.floorAndLoad(chains, geos, anchorLink, order);
       const first = new Array<number>(chains.length).fill(-1);
       for (const ci of order) {
@@ -562,10 +566,31 @@ export class ChainRig {
       const rel = relativeFrame(above, bone);
       const via = bone.parent === above ? null : rel.quaternion.clone().multiply(bone.quaternion.clone().invert());
       const restLocal = via ? via.clone().multiply(chain.restLocal[j]!) : chain.restLocal[j]!.clone();
-      geo.push({ bone, p, s, length, dir, radius, c1, c2, anchorPos: bone.parent === above ? bone.position.clone().multiplyScalar(parentScale) : rel.position, via, restLocal, own, mass: own.mass, inertia: own.inertia });
+      geo.push({ bone, p, s, length, dir, ...this.roomAsBuilt(bone, p, c1, c2, radius), c1, c2, anchorPos: bone.parent === above ? bone.position.clone().multiplyScalar(parentScale) : rel.position, via, restLocal, mass: own.mass, inertia: own.inertia });
       parentScale = s;
     }
     return geo;
+  }
+
+  /**
+   * How thick a link is to the rig's colliders: `radius`, or as much of it as its place as built leaves room for beside
+   * those it meets there (a panel lying on a thigh, a lock on a shoulder: part of the styled shape, which a contact at
+   * its full radius pushed centimetres away). Colliders that leave it no room it passes through (`passes`).
+   */
+  private roomAsBuilt(bone: THREE.Object3D, p: ChainLinkParams, c1: THREE.Vector3, c2: THREE.Vector3, radius: number): { radius: number; passes: number[] } {
+    const passes: number[] = [];
+    bone.matrixWorld.decompose(v3, q2, s1);
+    const la = c1.clone().applyQuaternion(q2).add(v3), lb = c2.clone().applyQuaternion(q2).add(v3);
+    for (let k = 0; k < this.colliderCount; k++) {
+      const d = this.drivers[this.firstCollider + k]!;
+      if (!d.c1 || !d.c2 || d.soft || (d.category & p.mask) === 0 || p.ignoreColliders?.includes(k)) continue;
+      const sc = worldScale(d.bone);
+      d.bone.matrixWorld.decompose(v3, q3, s1);
+      const room = segmentDistance(la, lb, v1.copy(d.c1).multiplyScalar(sc).applyQuaternion(q3).add(v3), v2.copy(d.c2).multiplyScalar(sc).applyQuaternion(q3).add(v3)) - d.radius;
+      if (room < CHAIN_LEAST_ROOM) passes.push(k);
+      else radius = Math.min(radius, room);
+    }
+    return { radius, passes };
   }
 
   /**
@@ -648,7 +673,8 @@ export class ChainRig {
     const n = geo.length;
     let parentBody = anchor;
     for (let j = 0; j < n; j++) {
-      const { bone, p, length, dir, radius, c1, c2, anchorPos, via, restLocal, own, mass, inertia } = geo[j]!;
+      const { bone, p, length, dir, radius, passes, c1, c2, anchorPos, via, restLocal, mass, inertia } = geo[j]!;
+      const own = capsuleMass(c1.distanceTo(c2), radius, p.density);
       const align = new THREE.Quaternion().setFromUnitVectors(Z, dir);
       const frameA = new THREE.Quaternion().copy(restLocal).multiply(align);
       writeFrame(bone, frame, 0);
@@ -718,6 +744,7 @@ export class ChainRig {
         if (!(collider >= 0 && collider < this.colliderCount)) throw new Error(`chain rig: ${bone.name} ignores collider ${collider} of ${this.colliderCount}`);
         this.set.ignoreOwn(body, this.firstCollider + collider);
       }
+      for (const collider of passes) this.set.ignoreOwn(body, this.firstCollider + collider);
       parentBody = body;
     }
   }

@@ -144,7 +144,8 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   `WorldOptions.softContact`: hertz, damping ratio, push-out speed). Moved into a link by the animation (a forearm in
   a skirt panel) it then presses it aside gently instead of fighting its stiff joint spring and whipping the links
   below. Box3D itself only distinguishes static from non-static contacts: the soft class is a local modification (see
-  Engine notes).
+  Engine notes). What touches a collider as built is part of the styled shape and stays where it is: the link is only as
+  thick as its place there leaves room for, and one with its axis inside the collider passes through it.
 - Failed joints: under accelerations beyond what the solver resolves at the world's substeps (a fling at about 20 g on
   millimetre links) a chain of short stiff links can run away into a spin that never settles. A chain with a link
   `CHAIN_BREAK_DISTANCE` (5 cm) off its joint anchor (or a non-finite state) is placed back in the shape its bones are
