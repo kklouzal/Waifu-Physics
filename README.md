@@ -120,8 +120,8 @@ bone has no twist; a strand card or ribbon skinned to a twisting chain turns int
   transverse inertia (a thin capsule spins about its own axis at almost no cost and rattled inside its twist limit;
   strand cards and skirt panels have width).
 - Contacts the solver cannot resolve are skipped for the step (a world pre-solve callback, installed by the first
-  chain set): a link's contact while its joint anchor lies inside the other shape (or within 5 mm of it: the posed
-  body moved a collider over the joint), and, against capsules and spheres, while the link's axis is inside the
+  chain set): a link's contact while its joint anchor lies inside the other shape (the posed body moved a
+  collider over the joint), and, against capsules and spheres, while the link's axis is inside the
   shape and the two move at a tunnelling speed relative to each other (a body collider that passed the contact
   margin in one step). The link passes and is pushed out once shallow or slow (a settled overlap is resolved).
 - `preStep(dt, end)`: `end` is when the step ends relative to the last sample (s), from the caller's fixed-step

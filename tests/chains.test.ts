@@ -223,6 +223,24 @@ test("contacts: a collider over a link's joint anchor is passed (it cannot be re
   below.w.dispose();
 });
 
+test("contacts: a thin strand lying along a collider is lifted by it as it rises, though its joints are close to the surface", async () => {
+  const e = await engine();
+  // Links of 3 mm, their joints 4 mm off a thigh along them; it comes up against them, turning about its upper end.
+  const { rig, w, c, holder } = hangingWithCollider(e, new THREE.Vector3(0.044, 0, 0), 0.003);
+  let inside = 0;
+  for (let i = 0; i < 240; i++) {
+    const angle = -Math.min(i * 0.01, 0.35);
+    holder.rotation.set(Math.PI / 2, 0, angle, "ZXY");
+    step(rig, w, c.root);
+    if (i > 5) inside = Math.max(inside, rig.metrics().penetrationAnyMax);
+  }
+  // Contacts at joints this close were dropped once: the strand hung straight on, 34 mm inside.
+  assert.ok(inside < 0.004, `${inside} m inside`);
+  assert.ok(rig.metrics().deviationMax > 0.3, `turned by ${rig.metrics().deviationMax} rad`);
+  rig.dispose();
+  w.dispose();
+});
+
 test("contacts: links pressed onto a collider by their springs (a skirt held in its shape as the thigh rises) lie still on it, however stiff", async () => {
   const e = await engine();
   for (const [sag, inside] of [[0.02, 0.0035], [0.05, 0.002], [0.1, 0.0015], [0.2, 0.001]] as const) {
