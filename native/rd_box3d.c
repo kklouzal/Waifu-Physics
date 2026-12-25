@@ -1497,13 +1497,16 @@ EMSCRIPTEN_KEEPALIVE int rd_sphere_query( rdWorld* w, int count, const float* sp
 // Box3D's continuous collision.
 // Shapes outside the set and its soft colliders (an arm) count as over the anchor from RD_CHAIN_ANCHOR_SLOP on: pushed
 // that near its joint a link has no lever, and shook. Not so the set's regular colliders: a link that rests on a thigh has
-// its joint there. Once one of those is over the joint the link's aim keeps it at the joint's depth (chainAim).
+// its joint there. Only one shorter than RD_CHAIN_LEVER (a strap end, a zip pull) has no lever anywhere, and keeps the
+// slop. Once such a collider is over the joint the link's aim keeps it at the joint's depth (chainAim).
 // ================================================================================================
 
 #define RD_CHAIN_IO_FLOATS 13
 #define RD_CHAIN_IO_MIN_SLOTS 4
 // How near (m) a shape outside the set, or a soft one of it, is over a joint.
 #define RD_CHAIN_ANCHOR_SLOP 0.005f
+// The least reach (m) from its joint with which a link has a lever against a push near the joint.
+#define RD_CHAIN_LEVER 0.03f
 
 struct rdChains;
 typedef struct rdChainRef
@@ -1521,6 +1524,7 @@ typedef struct rdChainAim
 	// Links: joint frames, the spring's target (rd_chains_tune) and the styled turn in it (without the sag it makes up for).
 	b3Transform fa;
 	b3Quat fb, target, styled;
+	bool lever; // Links: long enough to be pushed near the joint (RD_CHAIN_LEVER).
 	bool sprung, turned;
 	int firstPass; // Links: the first of its passes, or -1.
 	int covers; // Links: the body of its set over its joint, whose contact the last step dropped for that, or -1.
@@ -1662,7 +1666,7 @@ static bool chainContactResolvable( b3ShapeId link, b3ShapeId other, b3Pos point
 	const float* a = c->anchor + 3 * i;
 	b3Vec3 anchor = b3Add( b3RotateVector( t.q, ( b3Vec3 ){ a[0], a[1], a[2] } ), t.p );
 	const rdChainRef* over = (const rdChainRef*)b3Shape_GetUserData( other );
-	if ( chainSurfaceDistance( other, anchor ) < ( over != NULL ? 0.0f : RD_CHAIN_ANCHOR_SLOP ) )
+	if ( chainSurfaceDistance( other, anchor ) < ( over != NULL && over->set == c && c->aim[i].lever ? 0.0f : RD_CHAIN_ANCHOR_SLOP ) )
 	{
 		if ( over != NULL && over->set == c )
 			c->aim[i].covers = over->index;
@@ -1935,6 +1939,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 	m->radius = radius;
 	m->fa = fa;
 	m->fb = fb.q;
+	m->lever = b3MaxFloat( b3Distance( m->c1, fb.p ), b3Distance( m->c2, fb.p ) ) + radius > RD_CHAIN_LEVER;
 	m->target = m->styled = b3Quat_identity;
 	m->firstPass = m->covers = -1;
 	m->sprung = hertz > 0.0f;
@@ -2118,7 +2123,8 @@ static bool chainAimOut( rdChainAim* m, const rdChainAim* o, float deep, b3Quat*
 // in as built (no deeper than it was built: a lock on her back passed her for good as she looks up), and one that has come
 // over its joint (no deeper than the joint is: a panel on her thigh flipped through it as the contact was dropped). The
 // styled shape is laid out from the drivers down, each link turned about its joint; its target is turned likewise. The turn
-// follows from the pose. The contact keeps a link out of the rest; aimed round that as well, skirts jerked as she sat down.
+// follows from the pose, and from what covered the joint in the step before. The contact keeps a link out of the rest;
+// aimed round that as well, skirts jerked as she sat down.
 static void chainAim( rdChains* c )
 {
 	for ( int i = 0; i < c->count; ++i )
