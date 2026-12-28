@@ -1528,6 +1528,9 @@ typedef struct rdChainAim
 	bool sprung, turned;
 	int firstPass; // Links: the first of its passes, or -1.
 	int covers; // Links: the body of its set over its joint, whose contact the last step dropped for that, or -1.
+	// Links: the joint's cone (rad; 0: none), and whether it takes part in the coming step (chainCones).
+	float cone;
+	bool coneOn;
 	// Where the coming step takes a driver, or where a link's spring aims it from there.
 	b3Vec3 p;
 	b3Quat q;
@@ -1943,6 +1946,8 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_add_link( rdChains* c, int parent, uint32_t c
 	m->target = m->styled = b3Quat_identity;
 	m->firstPass = m->covers = -1;
 	m->sprung = hertz > 0.0f;
+	m->cone = cone;
+	m->coneOn = jd.enableConeLimit;
 	m->p = t.p;
 	m->q = t.q;
 	m->built = t;
@@ -2162,6 +2167,30 @@ static void chainAim( rdChains* c )
 	}
 }
 
+// How near its cone a link may be left without it (rad), and that many times what it turns in the step at its present speed.
+#define RD_CHAIN_CONE_NEAR 0.4f
+#define RD_CHAIN_CONE_TURNS 4.0f
+
+// Lets a joint's cone take part only in steps in which its link can reach it, which is all but never: the solver works it
+// out in every sub-step and again as it relaxes, 32 times a step, and one out of reach adds nothing to any of them. The motion
+// is the same to the bit, for 6 % less of the step. (The twist limits are too near for that: links do reach them.)
+static void chainCones( rdChains* c, float timeStep )
+{
+	for ( int i = 0; i < c->count; ++i )
+	{
+		rdChainAim* m = c->aim + i;
+		if ( !c->isLink[i] || m->cone <= 0.0f )
+			continue;
+		b3BodyId a = c->bodies[c->parent[i]], b = c->bodies[i];
+		b3Quat turn = b3InvMulQuat( b3MulQuat( b3Body_GetRotation( a ), m->fa.q ), b3MulQuat( b3Body_GetRotation( b ), m->fb ) );
+		float speed = b3Length( b3Sub( b3Body_GetAngularVelocity( b ), b3Body_GetAngularVelocity( a ) ) );
+		bool on = m->cone - b3GetSwingAngle( turn ) < RD_CHAIN_CONE_NEAR + RD_CHAIN_CONE_TURNS * timeStep * speed;
+		if ( on != m->coneOn )
+			b3SphericalJoint_EnableConeLimit( c->joints[i], on );
+		m->coneOn = on;
+	}
+}
+
 // Moves drivers [first, first + count) toward the frames at io[13 i] over timeStep (with matching velocities),
 // then applies the links' constant forces for the coming step. Validated first.
 EMSCRIPTEN_KEEPALIVE int rd_chains_track( rdChains* c, int first, int count, float timeStep )
@@ -2189,6 +2218,7 @@ EMSCRIPTEN_KEEPALIVE int rd_chains_track( rdChains* c, int first, int count, flo
 		c->aim[i].q = t.q;
 	}
 	chainAim( c );
+	chainCones( c, timeStep );
 	if ( c->forceCount > 0 )
 	{
 		for ( int i = 0; i < c->count; ++i )

@@ -953,14 +953,27 @@ export class ChainRig {
   carry(map: THREE.Matrix4): void {
     if (!this.sampled) return;
     map.decompose(v1, q3, v2);
+    // A figure kept at her place on a moving view is moved like this every frame and seldom turned. A turn below what the
+    // bodies' own numbers hold (a map made of two matrices has some in its last digits) is none.
+    const turned = Math.max(Math.abs(q3.x), Math.abs(q3.y), Math.abs(q3.z)) > 1e-9;
+    const place = (values: Float32Array, o: number) => {
+      if (turned) {
+        v2.set(values[o]!, values[o + 1]!, values[o + 2]!).applyMatrix4(map).toArray(values, o);
+        q1.set(values[o + 3]!, values[o + 4]!, values[o + 5]!, values[o + 6]!).premultiply(q3).normalize().toArray(values, o + 3);
+        return;
+      }
+      values[o]! += v1.x;
+      values[o + 1]! += v1.y;
+      values[o + 2]! += v1.z;
+    };
     const bodies = (first: number, count: number) => {
       if (!count) return;
       const s = this.states;
       this.set.read(first, count, s);
       for (let i = 0; i < count; i++) {
         const o = i * BODY_STATE_FLOATS;
-        v2.set(s[o]!, s[o + 1]!, s[o + 2]!).applyMatrix4(map).toArray(s, o);
-        q1.set(s[o + 3]!, s[o + 4]!, s[o + 5]!, s[o + 6]!).premultiply(q3).normalize().toArray(s, o + 3);
+        place(s, o);
+        if (!turned) continue;
         v2.set(s[o + 7]!, s[o + 8]!, s[o + 9]!).applyQuaternion(q3).toArray(s, o + 7);
         v2.set(s[o + 10]!, s[o + 11]!, s[o + 12]!).applyQuaternion(q3).toArray(s, o + 10);
       }
@@ -969,11 +982,7 @@ export class ChainRig {
     bodies(0, this.drivers.length);
     bodies(this.firstLink, this.links.length);
     for (const frames of [this.prevDriver, this.curDriver]) {
-      for (let i = 0; i < this.drivers.length; i++) {
-        const o = i * FRAME_FLOATS;
-        v2.set(frames[o]!, frames[o + 1]!, frames[o + 2]!).applyMatrix4(map).toArray(frames, o);
-        q1.set(frames[o + 3]!, frames[o + 4]!, frames[o + 5]!, frames[o + 6]!).premultiply(q3).normalize().toArray(frames, o + 3);
-      }
+      for (let i = 0; i < this.drivers.length; i++) place(frames, i * FRAME_FLOATS);
     }
   }
 
